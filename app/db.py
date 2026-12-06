@@ -1,4 +1,6 @@
 import sqlite3
+import time
+from contextlib import contextmanager
 from pathlib import Path
 
 SCHEMA = """
@@ -132,3 +134,28 @@ def execute(path, sql, params=()):
         return cursor.rowcount
     finally:
         conn.close()
+
+
+@contextmanager
+def transaction(path):
+    """Run multiple statements atomically: commit on exit, roll back on error.
+
+    ``BEGIN IMMEDIATE`` takes the write lock up front so quota check-then-update
+    sequences cannot interleave between connections.
+    """
+    conn = connect(path)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        yield conn
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def usage_day(now=None):
+    """Return the UTC day (``YYYY-MM-DD``) used for quota accounting."""
+    timestamp = time.time() if now is None else now
+    return time.strftime("%Y-%m-%d", time.gmtime(int(timestamp)))

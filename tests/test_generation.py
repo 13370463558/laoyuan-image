@@ -1,0 +1,314 @@
+import asyncio
+import io
+import json
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from app.mcp_client import MCPError
+
+PASSWORD = "correct horse battery"
+MODEL = "workbuddy-ai/hy-image-3.5"
+
+
+def _csrf(client):
+    return {"X-CSRF-Token": client.cookies.get("ly_csrf")}
+
+
+def _insert_user(
+    db_path,
+    username="carol",
+    user_id="u-carol",
+    role="user",
+    daily_limit=50,
+    status="active",
+):
+    from app import db
+    from app.auth import hash_password
+
+    now = int(time.time())
+    db.execute(
+        db_path,
+        "INSERT INTO users (id, username, password_hash, role, status, "
+        "must_change_password, daily_image_limit, created_at, last_login_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            user_id,
+            username,
+            hash_password(PASSWORD),
+            role,
+            status,
+            0,
+            daily_limit,
+            now,
+            None,
+        ),
+    )
+
+
+def _usage(db_path, user_id):
+    from app import db
+
+    rows = db.query(
+        db_path,
+        "SELECT images FROM usage WHERE user_id = ? AND day = ?",
+        (user_id, db.usage_day()),
+    )
+    return int(rows[0][0]) if rows else 0
+
+
+def _generation(db_path, generation_id):
+    from app import db
+
+    rows = db.query(
+        db_path,
+        "SELECT status, error, result_files, n FROM generations WHERE id = ?",
+        (generation_id,),
+    )
+    assert rows
+    return rows[0]
+
+
+async def _wait_terminal(db_path, generation_id, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        row = _generation(db_path, generation_id)
+        if row[0] in ("succeeded", "failed"):
+            return row
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"generation {generation_id} did not finish")
+
+
+class FakeMCP:
+    def __init__(self, images, error=None):
+        self.images = list(images)
+        self.error = error
+        self.calls = []
+
+    async def generate_image(self, **kwargs):
+        self.calls.append(kwargs)
+        if self.error is not None:
+            raise self.error
+        return list(self.images)
+
+    async def aclose(self):
+        pass
+
+
+@pytest.fixture
+def fake_mcp(sample_png_bytes):
+    # The brief's fake returns 1 image; sample_png_bytes is a 64x64 PNG.
+    return FakeMCP([sample_png_bytes])
+
+
+@pytest.fixture
+def fake_mcp_failing():
+    return FakeMCP([], error=MCPError("upstream exploded"))
+
+
+def _service(db_path, fake, data_dir=None):
+    from app import config
+    from app.generation import GenerationService
+
+    cfg = dict(config.DEFAULTS)
+    cfg["generation_concurrency"] = 1
+    return GenerationService(
+        db_path,
+        data_dir or db_path.parent,
+        cfg,
+        mcp_factory=lambda: fake,
+    )
+
+
+def _prepare_db(db_path, daily_limit=50):
+    from app import db
+
+    db.init_db(db_path)
+    _insert_user(db_path, daily_limit=daily_limit)
+
+
+@pytest.mark.asyncio
+async def test_submit_deducts_quota_and_worker_completes(fake_mcp, db_path):
+    from app.generation import GenerationRequest
+
+    _prepare_db(db_path)
+    service = _service(db_path, fake_mcp)
+    await service.start()
+    try:
+        generation_id = await service.submit(
+            "u-carol",
+            GenerationRequest(prompt="a quiet lake", model=MODEL, n=1),
+            [],
+        )
+        # Quota is pre-deducted inside submit, before any worker can run.
+        assert _usage(db_path, "u-carol") == 1
+        assert _generation(db_path, generation_id)[0] == "queued"
+
+        status, error, result_files, _n = await _wait_terminal(db_path, generation_id)
+        assert status == "succeeded", error
+        assert _usage(db_path, "u-carol") == 1
+
+        files = json.loads(result_files)
+        assert len(files) == 1
+        saved = db_path.parent / files[0]
+        assert saved.exists() and saved.suffix == ".png"
+        thumb = db_path.parent / "thumbs" / f"{generation_id}_0.webp"
+        assert thumb.exists() and thumb.suffix == ".webp"
+        assert fake_mcp.calls and fake_mcp.calls[0]["n"] == 1
+    finally:
+        await service.stop()
+
+
+@pytest.mark.asyncio
+async def test_failure_refunds_quota(fake_mcp_failing, db_path):
+    from app.generation import GenerationRequest
+
+    _prepare_db(db_path)
+    service = _service(db_path, fake_mcp_failing)
+    await service.start()
+    try:
+        generation_id = await service.submit(
+            "u-carol",
+            GenerationRequest(prompt="a broken lake", model=MODEL, n=2),
+            [],
+        )
+        assert _usage(db_path, "u-carol") == 2
+
+        status, error, _result_files, _n = await _wait_terminal(db_path, generation_id)
+        assert status == "failed"
+        assert "upstream exploded" in (error or "")
+        assert _usage(db_path, "u-carol") == 0
+        # A second refund must not deduct again.
+        assert service.refund_quota(generation_id, "again") is False
+        assert _usage(db_path, "u-carol") == 0
+    finally:
+        await service.stop()
+
+
+@pytest.mark.asyncio
+async def test_restart_marks_running_failed_and_refunds(db_path):
+    from app import db
+
+    _prepare_db(db_path)
+    now = int(time.time())
+    db.execute(
+        db_path,
+        "INSERT INTO generations (id, user_id, prompt, model, n, status, "
+        "created_at, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        ("g-interrupted", "u-carol", "old", MODEL, 2, "running", now, now),
+    )
+    db.execute(
+        db_path,
+        "INSERT INTO usage (user_id, day, images) VALUES (?, ?, ?)",
+        ("u-carol", db.usage_day(), 2),
+    )
+
+    service = _service(db_path, FakeMCP([]))
+    await service.start()
+    try:
+        status, error, _result_files, _n = _generation(db_path, "g-interrupted")
+        assert status == "failed"
+        assert "restart" in (error or "")
+        assert _usage(db_path, "u-carol") == 0
+    finally:
+        await service.stop()
+
+
+@pytest.fixture
+def user_client(client, db_path):
+    _insert_user(db_path)
+    response = client.post(
+        "/api/auth/login", json={"username": "carol", "password": PASSWORD}
+    )
+    assert response.status_code == 200
+    return client
+
+
+def test_quota_exceeded_returns_429(user_client, db_path):
+    from app import db
+
+    db.execute(
+        db_path, "UPDATE users SET daily_image_limit = 0 WHERE id = 'u-carol'"
+    )
+    response = user_client.post(
+        "/api/generations",
+        data={"prompt": "a cat", "model": MODEL, "n": "1"},
+        headers=_csrf(user_client),
+    )
+    assert response.status_code == 429
+
+
+def test_parameter_validation_rejects_bad_size(user_client):
+    response = user_client.post(
+        "/api/generations",
+        data={"prompt": "a cat", "model": MODEL, "n": "1", "size": "not-a-size"},
+        headers=_csrf(user_client),
+    )
+    assert response.status_code == 400
+
+
+@pytest.fixture
+def fake_client(db_path, sample_png_bytes):
+    from app.main import create_app
+
+    fake = FakeMCP([sample_png_bytes])
+    app = create_app(db_path=db_path, mcp_factory=lambda: fake)
+    with TestClient(app) as client:
+        _insert_user(db_path)
+        response = client.post(
+            "/api/auth/login", json={"username": "carol", "password": PASSWORD}
+        )
+        assert response.status_code == 200
+        yield client, db_path, fake
+
+
+def test_api_submit_fetch_media_and_delete(fake_client):
+    client, db_path, _fake = fake_client
+    response = client.post(
+        "/api/generations",
+        data={"prompt": "a red fox", "model": MODEL, "n": "1"},
+        headers=_csrf(client),
+    )
+    assert response.status_code == 200
+    generation_id = response.json()["id"]
+    assert response.json()["status"] == "queued"
+
+    deadline = time.monotonic() + 5
+    detail = None
+    while time.monotonic() < deadline:
+        detail = client.get(f"/api/generations/{generation_id}").json()
+        if detail["status"] in ("succeeded", "failed"):
+            break
+        time.sleep(0.02)
+    assert detail["status"] == "succeeded", detail
+    assert len(detail["results"]) == 1
+    url = detail["results"][0]["url"]
+    thumb_url = detail["results"][0]["thumb_url"]
+
+    image_response = client.get(url)
+    assert image_response.status_code == 200
+    assert image_response.headers["content-type"] == "image/png"
+    thumb_response = client.get(thumb_url)
+    assert thumb_response.status_code == 200
+
+    from app import db
+
+    paths = json.loads(
+        db.query(
+            db_path,
+            "SELECT result_files FROM generations WHERE id = ?",
+            (generation_id,),
+        )[0][0]
+    )
+    original = db_path.parent / paths[0]
+    thumb = db_path.parent / "thumbs" / f"{generation_id}_0.webp"
+    assert original.exists() and thumb.exists()
+
+    deleted = client.delete(
+        f"/api/generations/{generation_id}", headers=_csrf(client)
+    )
+    assert deleted.status_code == 200
+    assert client.get(f"/api/generations/{generation_id}").status_code == 404
+    assert not original.exists() and not thumb.exists()

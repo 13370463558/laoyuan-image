@@ -136,7 +136,7 @@ def stats(request: Request, admin: dict = Depends(auth.require_admin)):
             db_path, "SELECT COUNT(*) FROM users WHERE status <> 'deleted'"
         )[0][0]
     )
-    today = time.strftime("%Y-%m-%d")
+    today = db.usage_day()
     today_images = int(
         db.query(
             db_path,
