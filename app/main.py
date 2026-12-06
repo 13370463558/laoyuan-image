@@ -1,9 +1,11 @@
 import asyncio
 import logging
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app import admin, auth, config, creations, db, gallery, generation, users
@@ -12,6 +14,70 @@ from app.config import DATA_DIR
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 logger = logging.getLogger(__name__)
+
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self'; "
+        "img-src 'self' data: blob:; frame-ancestors 'none'"
+    ),
+}
+
+# The login endpoint must stay reachable without a session or CSRF token.
+API_PUBLIC_PATHS = frozenset({"/api/auth/login"})
+MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+MCP_HEALTH_TTL_SECONDS = 30.0
+MCP_HEALTH_TIMEOUT_SECONDS = 3.0
+
+
+def _json_error(status_code: int, detail: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content={"detail": detail},
+        headers=SECURITY_HEADERS,
+    )
+
+
+async def _probe_mcp(application: FastAPI) -> str:
+    """Return ``ok`` when the configured MCP endpoint answers ``initialize``.
+
+    Results are cached on the app state for ``MCP_HEALTH_TTL_SECONDS`` so the
+    unauthenticated health endpoint cannot be used to hammer the upstream.
+    """
+    now = time.monotonic()
+    cache = application.state.mcp_health
+    checked_at = cache.get("checked_at", 0.0)
+    if checked_at and now - checked_at < MCP_HEALTH_TTL_SECONDS:
+        return cache.get("status", "unknown")
+
+    factory = getattr(application.state, "mcp_factory", None)
+    settings = getattr(application.state, "config", None) or config.DEFAULTS
+    client = None
+    status = "disconnected"
+    try:
+        client = factory() if factory is not None else generation.default_mcp_client(settings)
+        connect = getattr(client, "connect", None)
+        if connect is None:
+            # Injected test doubles without a handshake are considered reachable.
+            status = "ok"
+        else:
+            await asyncio.wait_for(connect(), timeout=MCP_HEALTH_TIMEOUT_SECONDS)
+            status = "ok"
+    except Exception:
+        status = "disconnected"
+    finally:
+        if client is not None:
+            close = getattr(client, "aclose", None)
+            if close is not None:
+                try:
+                    await close()
+                except Exception:
+                    pass
+    cache["status"] = status
+    cache["checked_at"] = now
+    return status
 
 
 def create_app(db_path=None, mcp_factory=None):
@@ -52,10 +118,38 @@ def create_app(db_path=None, mcp_factory=None):
     application.state.db_path = database_path
     application.state.rate_limiter = auth.LoginRateLimiter()
     application.state.mcp_factory = mcp_factory
+    application.state.mcp_health = {"checked_at": 0.0, "status": "unknown"}
+
+    @application.middleware("http")
+    async def security_middleware(request: Request, call_next):
+        path = request.url.path
+        if path.startswith("/api/") and path not in API_PUBLIC_PATHS:
+            try:
+                user = auth.get_current_user(request)
+                auth.ensure_password_changed(user, path)
+            except HTTPException as exc:
+                return _json_error(exc.status_code, exc.detail)
+            if request.method in MUTATING_METHODS and not auth.csrf_ok(request):
+                return _json_error(403, "csrf_failed")
+        response = await call_next(request)
+        for name, value in SECURITY_HEADERS.items():
+            response.headers[name] = value
+        return response
+
+    @application.exception_handler(Exception)
+    async def unhandled_exception_handler(request: Request, exc: Exception):
+        logger.error(
+            "unhandled error on %s %s: %s",
+            request.method,
+            request.url.path,
+            exc,
+        )
+        return _json_error(500, "internal server error")
 
     @application.get("/healthz")
-    def healthz():
-        return {"status": "ok", "mcp": "unknown"}
+    async def healthz():
+        mcp_status = await _probe_mcp(application)
+        return {"status": "ok", "mcp": mcp_status}
 
     application.include_router(auth.router)
     application.include_router(admin.router)
