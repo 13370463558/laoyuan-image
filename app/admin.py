@@ -3,6 +3,7 @@
 import os
 import secrets
 import time
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -13,7 +14,7 @@ router = APIRouter(prefix="/api/admin", tags=["admin"])
 
 
 class CreateUserBody(BaseModel):
-    username: str = Field(min_length=1, max_length=64)
+    username: str = Field(min_length=1, max_length=32)
     password: str = Field(min_length=1, max_length=256)
     role: str = "user"
     daily_image_limit: int = users.DEFAULT_DAILY_LIMIT
@@ -57,6 +58,8 @@ def create_user(
     request: Request,
     admin: dict = Depends(auth.require_admin),
 ):
+    if not auth.csrf_ok(request):
+        raise HTTPException(status_code=403, detail="csrf_failed")
     db_path = _db_path(request)
     try:
         created = users.create_user(
@@ -79,6 +82,8 @@ def update_user(
     request: Request,
     admin: dict = Depends(auth.require_admin),
 ):
+    if not auth.csrf_ok(request):
+        raise HTTPException(status_code=403, detail="csrf_failed")
     db_path = _db_path(request)
     if user_id == admin["id"]:
         if body.status is not None and body.status != "active":
@@ -108,11 +113,13 @@ def delete_user(
     request: Request,
     admin: dict = Depends(auth.require_admin),
 ):
+    if not auth.csrf_ok(request):
+        raise HTTPException(status_code=403, detail="csrf_failed")
     if user_id == admin["id"]:
         raise HTTPException(status_code=400, detail="cannot delete self")
     db_path = _db_path(request)
     try:
-        users.delete_user(db_path, user_id)
+        users.delete_user(db_path, user_id, data_dir=Path(db_path).parent)
     except KeyError:
         raise HTTPException(status_code=404, detail="user not found")
     except ValueError as exc:
@@ -124,7 +131,11 @@ def delete_user(
 @router.get("/stats")
 def stats(request: Request, admin: dict = Depends(auth.require_admin)):
     db_path = _db_path(request)
-    user_count = int(db.query(db_path, "SELECT COUNT(*) FROM users")[0][0])
+    user_count = int(
+        db.query(
+            db_path, "SELECT COUNT(*) FROM users WHERE status <> 'deleted'"
+        )[0][0]
+    )
     today = time.strftime("%Y-%m-%d")
     today_images = int(
         db.query(

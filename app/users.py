@@ -1,5 +1,6 @@
 """User management: bootstrap admin, CRUD and validation."""
 
+import json
 import os
 import re
 import secrets
@@ -114,7 +115,9 @@ def get_user(db_path, user_id: str) -> dict | None:
 
 def list_users(db_path) -> list[dict]:
     rows = db.query(
-        db_path, f"SELECT {_USER_COLUMNS} FROM users ORDER BY created_at, username"
+        db_path,
+        f"SELECT {_USER_COLUMNS} FROM users "
+        "WHERE status <> 'deleted' ORDER BY created_at, username",
     )
     return [_user_fields(row) for row in rows]
 
@@ -235,7 +238,63 @@ def update_user(
     return updated
 
 
-def delete_user(db_path, user_id: str) -> None:
+def _result_paths(value) -> list[str]:
+    if not value:
+        return []
+    try:
+        data = json.loads(value)
+    except (TypeError, ValueError):
+        return [value] if isinstance(value, str) else []
+    if isinstance(data, list):
+        return [item for item in data if isinstance(item, str)]
+    if isinstance(data, dict):
+        files = data.get("files") or data.get("paths") or []
+        return [item for item in files if isinstance(item, str)]
+    return []
+
+
+def _collect_user_files(db_path, user_id: str) -> list[str]:
+    paths: list[str] = []
+    for file_path, thumb_path in db.query(
+        db_path,
+        "SELECT file_path, thumb_path FROM creations WHERE user_id = ?",
+        (user_id,),
+    ):
+        paths.extend([file_path, thumb_path])
+    for (result_files,) in db.query(
+        db_path,
+        "SELECT result_files FROM generations WHERE user_id = ?",
+        (user_id,),
+    ):
+        paths.extend(_result_paths(result_files))
+    return paths
+
+
+def _delete_files(paths: list[str], data_dir) -> None:
+    base = Path(data_dir).resolve()
+    for raw in paths:
+        if not raw:
+            continue
+        try:
+            target = Path(raw).resolve()
+        except (OSError, RuntimeError, TypeError):
+            continue
+        if not target.is_relative_to(base):
+            continue
+        try:
+            if target.is_file():
+                target.unlink()
+        except OSError:
+            continue
+
+
+def delete_user(db_path, user_id: str, data_dir=None) -> None:
+    """Soft-delete a user, revoke sessions and purge personal data.
+
+    The user row is kept with ``status='deleted'`` so gallery posts keep a
+    resolvable author. Personal creations/generations rows and their files plus
+    usage rows are removed; gallery posts and their copied files are retained.
+    """
     current = get_user(db_path, user_id)
     if current is None:
         raise KeyError(user_id)
@@ -246,8 +305,16 @@ def delete_user(db_path, user_id: str) -> None:
     ):
         raise ValueError("at least one active admin required")
 
+    if data_dir is not None:
+        _delete_files(_collect_user_files(db_path, user_id), data_dir)
+
     db.execute(db_path, "DELETE FROM sessions WHERE user_id = ?", (user_id,))
-    db.execute(db_path, "DELETE FROM users WHERE id = ?", (user_id,))
+    db.execute(db_path, "DELETE FROM creations WHERE user_id = ?", (user_id,))
+    db.execute(db_path, "DELETE FROM generations WHERE user_id = ?", (user_id,))
+    db.execute(db_path, "DELETE FROM usage WHERE user_id = ?", (user_id,))
+    db.execute(
+        db_path, "UPDATE users SET status = 'deleted' WHERE id = ?", (user_id,)
+    )
 
 
 def bootstrap_admin(
@@ -258,17 +325,36 @@ def bootstrap_admin(
     db.init_db(db_path)
 
     credentials_path = data_dir / ADMIN_CREDENTIALS_FILE
-    existing = db.query(
+    active = db.query(
         db_path,
-        "SELECT username FROM users WHERE role = 'admin' "
+        "SELECT username FROM users WHERE role = 'admin' AND status = 'active' "
         "ORDER BY created_at, username LIMIT 1",
     )
-    if existing:
+    if active:
         return AdminCredential(
-            path=credentials_path, username=existing[0][0], exists=True
+            path=credentials_path, username=active[0][0], exists=True
         )
 
     password = _generate_password(16)
+    existing_admin = db.query(
+        db_path,
+        "SELECT id, username FROM users WHERE role = 'admin' "
+        "ORDER BY created_at, username LIMIT 1",
+    )
+    if existing_admin:
+        user_id, username = existing_admin[0]
+        update_user(
+            db_path,
+            user_id,
+            status="active",
+            role="admin",
+            password=password,
+        )
+        _write_credentials(credentials_path, username, password)
+        return AdminCredential(
+            path=credentials_path, username=username, exists=False
+        )
+
     create_user(
         db_path,
         ADMIN_USERNAME,
