@@ -8,6 +8,23 @@ from PIL import Image
 PASSWORD = "correct horse battery"
 
 
+class _StubMCP:
+    """Inert MCP double so the shared app fixtures never touch the real upstream."""
+
+    async def connect(self):
+        return None
+
+    async def generate_image(self, **_kwargs):
+        raise RuntimeError("stub MCP must not generate images in shared fixtures")
+
+    async def aclose(self):
+        return None
+
+
+def _stub_mcp_factory():
+    return _StubMCP()
+
+
 def _insert_user(db_path, username, user_id, role="user"):
     from app import db
     from app.auth import hash_password
@@ -48,7 +65,7 @@ def db_path(data_dir):
 def app(db_path):
     from app.main import create_app
 
-    return create_app(db_path=db_path)
+    return create_app(db_path=db_path, mcp_factory=_stub_mcp_factory)
 
 
 @pytest.fixture
@@ -74,7 +91,7 @@ def user_client(client, db_path):
 def other_user_client(db_path):
     from app.main import create_app
 
-    app = create_app(db_path=db_path)
+    app = create_app(db_path=db_path, mcp_factory=_stub_mcp_factory)
     with TestClient(app) as second:
         _insert_user(db_path, "dave", "u-dave")
         _login(second, "dave")
@@ -85,7 +102,7 @@ def other_user_client(db_path):
 def admin_client(db_path):
     from app.main import create_app
 
-    app = create_app(db_path=db_path)
+    app = create_app(db_path=db_path, mcp_factory=_stub_mcp_factory)
     with TestClient(app) as second:
         _insert_user(db_path, "root", "u-root", role="admin")
         _login(second, "root")

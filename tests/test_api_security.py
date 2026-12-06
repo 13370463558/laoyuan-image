@@ -1,5 +1,7 @@
+import asyncio
 import time
 
+import pytest
 from fastapi.testclient import TestClient
 
 PASSWORD = "correct horse battery"
@@ -76,9 +78,7 @@ def test_non_image_upload_rejected(user_client, sample_png_bytes):
     assert response.status_code == 400
 
 
-def test_security_headers(client):
-    response = client.get("/healthz")
-    assert response.status_code == 200
+def _assert_security_headers(response):
     assert response.headers["X-Content-Type-Options"] == "nosniff"
     assert response.headers["X-Frame-Options"] == "DENY"
     assert response.headers["Referrer-Policy"] == "no-referrer"
@@ -88,16 +88,29 @@ def test_security_headers(client):
     )
 
 
+def test_security_headers(client):
+    response = client.get("/healthz")
+    assert response.status_code == 200
+    _assert_security_headers(response)
+
+    unauthorized = client.get("/api/creations")
+    assert unauthorized.status_code == 401
+    _assert_security_headers(unauthorized)
+
+
 def test_mutating_api_requires_csrf(user_client):
     response = user_client.post(
         "/api/creations", json={"generation_id": "x"}
     )
     assert response.status_code == 403
+    assert response.json()["detail"] == "csrf_failed"
+    _assert_security_headers(response)
 
 
 def test_admin_api_requires_admin(user_client):
     response = user_client.get("/api/admin/users")
     assert response.status_code == 403
+    _assert_security_headers(response)
 
 
 def test_unauthorized_returns_json(client):
@@ -145,6 +158,17 @@ def test_unknown_api_returns_json_404(user_client):
     response = user_client.get("/api/does-not-exist")
     assert response.status_code == 404
     assert response.headers["content-type"].startswith("application/json")
+    _assert_security_headers(response)
+
+
+def test_login_trailing_slash_is_not_public(client):
+    response = client.post(
+        "/api/auth/login/", json={"username": "nobody", "password": "x"}
+    )
+    assert response.status_code == 401
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.json()["detail"] == "not authenticated"
+    assert "ly_session" not in response.cookies
 
 
 def test_server_error_returns_json_with_headers(db_path):
@@ -211,3 +235,26 @@ def test_healthz_reports_disconnected_mcp(db_path):
     assert response.status_code == 200
     assert response.json()["status"] == "ok"
     assert response.json()["mcp"] == "disconnected"
+
+
+class _SlowMCP:
+    def __init__(self):
+        self.connect_calls = 0
+
+    async def connect(self):
+        self.connect_calls += 1
+        await asyncio.sleep(0.05)
+
+    async def aclose(self):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_probe_mcp_single_flight(db_path):
+    from app.main import _probe_mcp, create_app
+
+    probe = _SlowMCP()
+    app = create_app(db_path=db_path, mcp_factory=lambda: probe)
+    results = await asyncio.gather(*(_probe_mcp(app) for _ in range(5)))
+    assert results == ["ok"] * 5
+    assert probe.connect_calls == 1

@@ -40,44 +40,59 @@ def _json_error(status_code: int, detail: str) -> JSONResponse:
     )
 
 
+def _mcp_cache_fresh(cache: dict) -> bool:
+    checked_at = cache.get("checked_at", 0.0)
+    return bool(checked_at) and (
+        time.monotonic() - checked_at < MCP_HEALTH_TTL_SECONDS
+    )
+
+
 async def _probe_mcp(application: FastAPI) -> str:
     """Return ``ok`` when the configured MCP endpoint answers ``initialize``.
 
     Results are cached on the app state for ``MCP_HEALTH_TTL_SECONDS`` so the
-    unauthenticated health endpoint cannot be used to hammer the upstream.
+    unauthenticated health endpoint cannot be used to hammer the upstream. A
+    lock keeps a cache-expiry stampede down to one probe: concurrent callers
+    re-check the cache after acquiring it and reuse the fresh result.
     """
-    now = time.monotonic()
     cache = application.state.mcp_health
-    checked_at = cache.get("checked_at", 0.0)
-    if checked_at and now - checked_at < MCP_HEALTH_TTL_SECONDS:
+    if _mcp_cache_fresh(cache):
         return cache.get("status", "unknown")
 
-    factory = getattr(application.state, "mcp_factory", None)
-    settings = getattr(application.state, "config", None) or config.DEFAULTS
-    client = None
-    status = "disconnected"
-    try:
-        client = factory() if factory is not None else generation.default_mcp_client(settings)
-        connect = getattr(client, "connect", None)
-        if connect is None:
-            # Injected test doubles without a handshake are considered reachable.
-            status = "ok"
-        else:
-            await asyncio.wait_for(connect(), timeout=MCP_HEALTH_TIMEOUT_SECONDS)
-            status = "ok"
-    except Exception:
+    async with application.state.mcp_health_lock:
+        if _mcp_cache_fresh(cache):
+            return cache.get("status", "unknown")
+
+        factory = getattr(application.state, "mcp_factory", None)
+        settings = getattr(application.state, "config", None) or config.DEFAULTS
+        client = None
         status = "disconnected"
-    finally:
-        if client is not None:
-            close = getattr(client, "aclose", None)
-            if close is not None:
-                try:
-                    await close()
-                except Exception:
-                    pass
-    cache["status"] = status
-    cache["checked_at"] = now
-    return status
+        try:
+            client = (
+                factory() if factory is not None else generation.default_mcp_client(settings)
+            )
+            connect = getattr(client, "connect", None)
+            if connect is None:
+                # Injected test doubles without a handshake are considered reachable.
+                status = "ok"
+            else:
+                await asyncio.wait_for(
+                    connect(), timeout=MCP_HEALTH_TIMEOUT_SECONDS
+                )
+                status = "ok"
+        except Exception:
+            status = "disconnected"
+        finally:
+            if client is not None:
+                close = getattr(client, "aclose", None)
+                if close is not None:
+                    try:
+                        await close()
+                    except Exception:
+                        pass
+        cache["status"] = status
+        cache["checked_at"] = time.monotonic()
+        return status
 
 
 def create_app(db_path=None, mcp_factory=None):
@@ -119,6 +134,7 @@ def create_app(db_path=None, mcp_factory=None):
     application.state.rate_limiter = auth.LoginRateLimiter()
     application.state.mcp_factory = mcp_factory
     application.state.mcp_health = {"checked_at": 0.0, "status": "unknown"}
+    application.state.mcp_health_lock = asyncio.Lock()
 
     @application.middleware("http")
     async def security_middleware(request: Request, call_next):
@@ -139,10 +155,10 @@ def create_app(db_path=None, mcp_factory=None):
     @application.exception_handler(Exception)
     async def unhandled_exception_handler(request: Request, exc: Exception):
         logger.error(
-            "unhandled error on %s %s: %s",
+            "unhandled error on %s %s (%s)",
             request.method,
             request.url.path,
-            exc,
+            type(exc).__name__,
         )
         return _json_error(500, "internal server error")
 

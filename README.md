@@ -53,7 +53,7 @@ curl http://127.0.0.1:7866/healthz
 ## 安全说明
 
 - 除 `/api/auth/login` 外，所有 `/api/*` 请求要求登录；写操作（POST/PUT/PATCH/DELETE）要求 `X-CSRF-Token` 请求头，值与 `ly_csrf` cookie 一致。
-- 强制改密：用户处于 `must_change_password` 状态时，仅可访问 `/api/auth/me`、`/api/auth/logout`、`/api/auth/change-password`，其他 API 返回 403 `password_change_required`。
+- 强制改密：用户处于 `must_change_password` 状态时，仅可访问 `/api/auth/me`、`/api/auth/logout`、`/api/auth/change-password`，其他 API 返回 403 `password_change_required`。该 gate 只覆盖 `/api/*`；`/media/*` 仍要求登录且按资源 owner/admin 权限校验。
 - 生成媒体仅本人或管理员可访问；画廊媒体仅登录用户可见。
 - 上传文件校验文件名（拒绝路径穿越）与图片 MIME，并用 Pillow 实际解码。
 - 统一安全响应头：`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、CSP。
