@@ -22,6 +22,11 @@ class MCPError(Exception):
 
 class MCPClient:
     def __init__(self, url, timeout=600, transport=None):
+        """Create a per-task client.
+
+        ``transport`` is only for tests (``httpx.MockTransport``); production
+        callers leave it as ``None``.
+        """
         self.url = url
         self._client = httpx.AsyncClient(
             timeout=httpx.Timeout(timeout),
@@ -155,7 +160,9 @@ class MCPClient:
                 arguments[key] = value
 
         result = await self.call_tool("generate_image", arguments)
-        images = await self._collect_images(result)
+        # An explicit job id outranks URLs in pending/status text: a status or
+        # help-page URL must not be mistaken for a finished image.
+        images = self._collect_inline_images(result)
         if images:
             return images
 
@@ -163,18 +170,32 @@ class MCPClient:
         if job_id:
             return await self._poll_result(job_id)
 
+        images = await self._collect_text_images(result)
+        if images:
+            return images
+
         raise MCPError("MCP generate_image returned no images")
 
-    async def _collect_images(self, result):
+    def _collect_inline_images(self, result):
         images = []
         for item in result.get("content", []):
-            if not isinstance(item, dict):
-                continue
-            if item.get("type") == "image" and item.get("data"):
+            if (
+                isinstance(item, dict)
+                and item.get("type") == "image"
+                and item.get("data")
+            ):
                 images.append(self._decode_image(item["data"]))
-            elif item.get("type") == "text" and item.get("text"):
-                for url in self._extract_urls(item["text"]):
-                    images.append(await self._download(url))
+        return images
+
+    async def _collect_text_images(self, result):
+        images = []
+        for item in result.get("content", []):
+            if not isinstance(item, dict) or item.get("type") != "text":
+                continue
+            for url in self._extract_urls(item.get("text") or ""):
+                data = await self._download(url)
+                if data is not None:
+                    images.append(data)
         return images
 
     @staticmethod
@@ -188,7 +209,7 @@ class MCPClient:
 
     @staticmethod
     def _extract_urls(text):
-        return [match.rstrip(".,;:!?)]}\"'") for match in _URL_RE.findall(text)]
+        return [match.rstrip(".,;:!?") for match in _URL_RE.findall(text)]
 
     @staticmethod
     def _find_job_id(result):
@@ -205,6 +226,9 @@ class MCPClient:
         response = await self._client.get(url)
         if not 200 <= response.status_code < 300:
             raise MCPError(f"failed to download image {url}: HTTP {response.status_code}")
+        content_type = response.headers.get("Content-Type", "")
+        if not content_type.lower().startswith("image/"):
+            return None
         return response.content
 
     async def _poll_result(self, job_id):
@@ -214,7 +238,15 @@ class MCPClient:
                 raise MCPError(f"timed out waiting for generation_result {job_id}")
             await asyncio.sleep(POLL_INTERVAL)
             result = await self.call_tool("generation_result", {"id": job_id})
-            images = await self._collect_images(result)
+            images = self._collect_inline_images(result)
             if images:
                 return images
-            job_id = self._find_job_id(result) or job_id
+
+            next_job_id = self._find_job_id(result)
+            if next_job_id:
+                job_id = next_job_id
+                continue
+
+            images = await self._collect_text_images(result)
+            if images:
+                return images

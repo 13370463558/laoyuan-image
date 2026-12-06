@@ -18,14 +18,24 @@ def _rpc_result(request_id, result):
 class StubServer:
     """Minimal Streamable HTTP MCP endpoint used through httpx.MockTransport."""
 
-    def __init__(self, tool_results, downloads=None):
+    def __init__(self, tool_results, downloads=None, pending_result=None):
         self._tool_results = list(tool_results)
         self.downloads = dict(downloads or {})
+        self.downloads_requested = []
+        self._pending_result = pending_result or {
+            "content": [{"type": "text", "text": "still working"}],
+            "isError": False,
+        }
         self.requests = []
 
     def __call__(self, request):
         if request.url.host == "example.test":
-            return httpx.Response(200, content=self.downloads[request.url.path])
+            self.downloads_requested.append(request.url.path)
+            return httpx.Response(
+                200,
+                content=self.downloads[request.url.path],
+                headers={"Content-Type": "image/png"},
+            )
 
         payload = json.loads(request.content)
         self.requests.append((request, payload))
@@ -47,7 +57,7 @@ class StubServer:
         if method == "notifications/initialized":
             return httpx.Response(202)
         if method == "tools/call":
-            result = self._tool_results.pop(0)
+            result = self._tool_results.pop(0) if self._tool_results else self._pending_result
             return httpx.Response(200, json=_rpc_result(payload["id"], result))
         raise AssertionError(f"unexpected method {method}")
 
@@ -112,10 +122,14 @@ async def test_parse_text_url_downloads_image(sample_png_bytes):
     )
     client = _client(server)
 
-    images = await client.generate_image("a dog")
+    reference_images = ["data:image/png;base64,AAAA"]
+    images = await client.generate_image("a dog", reference_images=reference_images)
 
     assert images == [sample_png_bytes]
-    assert server.requests[2][1]["params"]["arguments"] == {"prompt": "a dog"}
+    assert server.requests[2][1]["params"]["arguments"] == {
+        "prompt": "a dog",
+        "reference_images": reference_images,
+    }
     await client.aclose()
 
 
@@ -194,4 +208,61 @@ async def test_http_error_raises():
 
     with pytest.raises(MCPError, match="500"):
         await client.generate_image("a cat")
+    await client.aclose()
+
+
+async def test_pending_text_url_does_not_beat_job_id(monkeypatch, sample_png_bytes):
+    monkeypatch.setattr("app.mcp_client.POLL_INTERVAL", 0)
+    server = StubServer(
+        [
+            {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": 'status https://example.test/status generation_result with id "job-9"',
+                    }
+                ],
+                "isError": False,
+            },
+            _image_result(sample_png_bytes),
+        ],
+        downloads={"/status": b"<html>pending</html>"},
+    )
+    client = _client(server)
+
+    images = await client.generate_image("a wolf")
+
+    assert images == [sample_png_bytes]
+    assert server.downloads_requested == []
+    tool_calls = [payload for _, payload in server.requests if payload["method"] == "tools/call"]
+    assert [call["params"]["name"] for call in tool_calls] == [
+        "generate_image",
+        "generation_result",
+    ]
+    assert tool_calls[1]["params"]["arguments"] == {"id": "job-9"}
+    await client.aclose()
+
+
+async def test_poll_timing_constants():
+    import app.mcp_client as mcp_module
+
+    assert mcp_module.POLL_INTERVAL == 3.0
+    assert mcp_module.POLL_TIMEOUT == 300.0
+
+
+async def test_poll_times_out_when_job_stays_pending(monkeypatch):
+    monkeypatch.setattr("app.mcp_client.POLL_INTERVAL", 0.001)
+    monkeypatch.setattr("app.mcp_client.POLL_TIMEOUT", 0.05)
+    server = StubServer(
+        [
+            {
+                "content": [{"type": "text", "text": 'generation_result with id "job-2"'}],
+                "isError": False,
+            }
+        ]
+    )
+    client = _client(server)
+
+    with pytest.raises(MCPError, match="timed out"):
+        await client.generate_image("a bear")
     await client.aclose()
