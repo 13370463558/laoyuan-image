@@ -339,6 +339,7 @@ def test_polls_generation_result_when_id_returned(monkeypatch):
 
 **文件：**
 - 创建：`app/generation.py`
+- 修改：`app/db.py`（增加 `transaction()` 上下文管理器）
 - 修改：`app/main.py`
 - 创建：`tests/test_generation.py`
 
@@ -366,6 +367,7 @@ def test_quota_exceeded_returns_429(user_client):
 
 - [ ] **步骤 3：实现 `app/generation.py`**
 
+- 先在 `app/db.py` 增加 `transaction(path)` 上下文管理器：`with transaction(db) as conn:` 内执行多条语句，退出时提交，异常回滚；配额预扣、退款必须使用它保证原子性。
 - `@dataclass GenerationRequest`：prompt, model, size, resolution, quality, n, reference_files。
 - `validate_request(req) -> None`：prompt 1–2000 字；model 在允许列表；n 1–4；size 匹配 `^\d{2,5}x\d{2,5}$` 或常见宽高比；resolution 枚举；quality 枚举；参考图数量 ≤4。
 - `class GenerationService`：
