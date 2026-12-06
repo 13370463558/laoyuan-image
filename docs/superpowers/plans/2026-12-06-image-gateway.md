@@ -627,6 +627,39 @@ def test_quota_summary_returns_limit_used_and_remaining(user_client):
 运行：`.venv/bin/pytest tests/test_generation.py -v`
 预期：PASS。
 
+## 任务 10c：画廊发布支持单张 index
+
+**文件：**
+- 修改：`app/gallery.py`
+- 修改：`tests/test_gallery.py`
+
+- [ ] **步骤 1：编写失败的测试**
+
+在 `tests/test_gallery.py` 增加：
+```python
+def test_publish_generation_index_selects_second_image(user_client, succeeded_generation_with_two_images):
+    r = user_client.post("/api/gallery", json={"generation_id": succeeded_generation_with_two_images, "index": 1})
+    assert r.status_code == 200
+    # 读取已发布的 gallery 文件，与第二张源图字节一致（或哈希一致）
+```
+
+- [ ] **步骤 2：运行测试验证失败**
+
+运行：`.venv/bin/pytest tests/test_gallery.py::test_publish_generation_index_selects_second_image -v`
+预期：FAIL，`index` 被忽略或 422。
+
+- [ ] **步骤 3：实现 index**
+
+- `PublishBody` 增加 `index: int = Field(default=0, ge=0, le=99)`。
+- `publish(..., index=0)` 传给 `_generation_source(..., index)`；`_generation_source` 用 `files[index]`（越界抛 `GallerySourceNotReady`）。
+- `publish_route` 传 `body.index`。
+- creation 来源忽略 index。
+
+- [ ] **步骤 4：运行测试验证通过**
+
+运行：`.venv/bin/pytest tests/test_gallery.py -v`
+预期：PASS。
+
 ## 任务 11：画图页（designer）
 
 **文件：**
