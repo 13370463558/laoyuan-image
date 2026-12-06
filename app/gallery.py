@@ -111,17 +111,24 @@ def _row_to_dict(row) -> dict:
 def _creation_source(db_path, data_dir, user_id, creation_id):
     rows = db.query(
         db_path,
-        "SELECT user_id, file_path, prompt, model, params FROM creations "
-        "WHERE id = ?",
+        "SELECT user_id, file_path, prompt, model, params, generation_id "
+        "FROM creations WHERE id = ?",
         (creation_id,),
     )
     if not rows or rows[0][0] != user_id:
         raise GalleryNotFound("creation not found")
-    _owner, file_path, prompt, model, params_text = rows[0]
+    _owner, file_path, prompt, model, params_text, generation_id = rows[0]
     source = _resolve(data_dir, file_path)
     if source is None or not source.is_file():
         raise GalleryNotFound("creation image not found")
-    return source, prompt, model, _parse_params(params_text)
+    params = _parse_params(params_text)
+    if generation_id:
+        gens = db.query(
+            db_path, "SELECT n FROM generations WHERE id = ?", (generation_id,)
+        )
+        if gens and gens[0][0] is not None:
+            params["n"] = int(gens[0][0])
+    return source, prompt, model, params
 
 
 def _parse_result_files(result_text) -> list:
@@ -157,7 +164,7 @@ def _generation_file(data_dir, user_id, generation_id, item, index=0):
 def _generation_source(db_path, data_dir, user_id, generation_id):
     rows = db.query(
         db_path,
-        "SELECT user_id, prompt, model, size, resolution, quality, status, "
+        "SELECT user_id, prompt, model, n, size, resolution, quality, status, "
         "result_files FROM generations WHERE id = ?",
         (generation_id,),
     )
@@ -167,6 +174,7 @@ def _generation_source(db_path, data_dir, user_id, generation_id):
         _owner,
         prompt,
         model,
+        n,
         size,
         resolution,
         quality,
@@ -184,6 +192,7 @@ def _generation_source(db_path, data_dir, user_id, generation_id):
     params = {
         key: value
         for key, value in (
+            ("n", n),
             ("size", size),
             ("resolution", resolution),
             ("quality", quality),
@@ -277,7 +286,10 @@ def _decode_cursor(cursor) -> tuple[int, int]:
 
 
 def list_posts(db_path, limit=50, before=None, cursor=None):
-    """Return ``(items, next_cursor)`` of published posts, newest first."""
+    """Return ``(items, next_cursor)`` of published posts, newest first.
+
+    ``cursor`` takes precedence over ``before`` when both are supplied.
+    """
     limit = max(1, min(int(limit), 100))
     sql = (
         f"SELECT g.rowid, {_POST_COLUMNS} FROM gallery_posts g "
@@ -371,6 +383,7 @@ def set_status(db_path, actor, post_id, status) -> dict:
 
 
 def hide_post(db_path, actor, post_id) -> dict:
+    """Convenience alias for the admin moderation path (``set_status`` hidden)."""
     return set_status(db_path, actor, post_id, "hidden")
 
 

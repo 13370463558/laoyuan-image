@@ -352,4 +352,9 @@ def test_gallery_placeholders(admin_client):
     r = admin_client.get("/api/admin/gallery")
     assert r.status_code == 200
     assert r.json()["items"] == []
-    assert admin_client.patch("/api/admin/gallery/whatever", json={}).status_code == 404
+    assert (
+        admin_client.patch(
+            "/api/admin/gallery/whatever", json={}, headers=_csrf(admin_client)
+        ).status_code
+        == 404
+    )

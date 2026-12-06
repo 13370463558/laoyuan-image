@@ -17,6 +17,7 @@ def test_publish_creation_copies_independent_file(
     thumb = data_dir / "thumbs" / f"gallery_{post['id']}.webp"
     assert copied.is_file()
     assert thumb.is_file()
+    assert post["params"]["n"] == 1
 
     # 删除 creation 后，画廊图片仍可访问
     user_client.delete(
@@ -35,6 +36,18 @@ def test_gallery_list_contains_prompt(user_client, published_gallery):
     items = user_client.get("/api/gallery").json()["items"]
     assert items[0]["prompt"] == published_gallery["prompt"]
     assert items[0]["username"] == "carol"
+
+
+def test_other_user_can_view_post_to_copy_prompt(
+    user_client, other_user_client, published_gallery
+):
+    response = other_user_client.get(f"/api/gallery/{published_gallery['id']}")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["prompt"] == published_gallery["prompt"]
+    assert body["username"] == "carol"
+    assert other_user_client.get(published_gallery["url"]).status_code == 200
+    assert other_user_client.get(published_gallery["thumb_url"]).status_code == 200
 
 
 def test_owner_can_unpublish(user_client, published_gallery):
@@ -65,7 +78,9 @@ def test_publish_and_delete_require_csrf(user_client, saved_creation, published_
     assert user_client.delete(f"/api/gallery/{published_gallery['id']}").status_code == 403
 
 
-def test_admin_can_hide_gallery(admin_client, user_client, published_gallery):
+def test_admin_can_hide_gallery(
+    admin_client, user_client, other_user_client, published_gallery
+):
     response = admin_client.patch(
         f"/api/admin/gallery/{published_gallery['id']}",
         json={"status": "hidden"},
@@ -75,6 +90,11 @@ def test_admin_can_hide_gallery(admin_client, user_client, published_gallery):
     assert response.json()["status"] == "hidden"
 
     assert user_client.get("/api/gallery").json()["items"] == []
+    assert (
+        other_user_client.get(f"/media/gallery/{published_gallery['id']}").status_code
+        == 404
+    )
+    assert user_client.get(f"/media/gallery/{published_gallery['id']}").status_code == 200
     admin_items = admin_client.get("/api/admin/gallery").json()["items"]
     assert [item["id"] for item in admin_items] == [published_gallery["id"]]
     assert admin_items[0]["status"] == "hidden"
@@ -110,6 +130,7 @@ def test_publish_generation_and_cursor_pagination(
         )
         assert response.status_code == 200, response.text
         post_ids.append(response.json()["id"])
+        assert response.json()["params"]["n"] == 1
     db.execute(
         db_path,
         "UPDATE gallery_posts SET created_at = ?",

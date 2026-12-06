@@ -186,11 +186,11 @@ def update_gallery(
     body: dict | None = None,
     admin: dict = Depends(auth.require_admin),
 ):
+    if not auth.csrf_ok(request):
+        raise HTTPException(status_code=403, detail="csrf_failed")
     db_path = _db_path(request)
     if gallery.get_post(db_path, post_id) is None:
         raise HTTPException(status_code=404, detail="gallery post not found")
-    if not auth.csrf_ok(request):
-        raise HTTPException(status_code=403, detail="csrf_failed")
     status = (body or {}).get("status")
     try:
         return gallery.set_status(db_path, admin, post_id, status)
