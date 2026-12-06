@@ -738,22 +738,54 @@ body.nav-locked {
 
 .form-error,
 .notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
   margin: 0 0 18px;
-  padding: 10px 12px;
-  border: 1px solid var(--danger-line);
+  padding: 11px 13px;
+  border: 1px solid rgba(208, 147, 132, 0.5);
   border-left-width: 2px;
   border-radius: 8px;
-  background: var(--danger-soft);
-  color: #e6b7ac;
+  background: rgba(208, 147, 132, 0.14);
+  color: #f0c5ba;
   font-size: 12.5px;
   line-height: 1.65;
   animation: fade 0.25s var(--ease);
+}
+
+.form-error::before {
+  content: "!";
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 17px;
+  height: 17px;
+  margin-top: 1px;
+  border: 1px solid var(--danger-line);
+  border-radius: 50%;
+  background: rgba(208, 147, 132, 0.14);
+  color: var(--danger);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
 }
 
 .notice {
   border-color: var(--accent-line);
   background: var(--accent-soft);
   color: var(--accent-strong);
+}
+
+.notice::before {
+  content: "";
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  margin-top: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 8px rgba(198, 171, 124, 0.6);
 }
 
 .card-foot {
@@ -1654,6 +1686,18 @@ body.nav-locked {
     font-size: 16px;
   }
 
+  .reveal {
+    right: 2px;
+    min-width: 52px;
+    height: 44px;
+    padding: 0 12px;
+    font-size: 10px;
+  }
+
+  .input-row .input {
+    padding-right: 74px;
+  }
+
   .app-shell {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -1665,14 +1709,17 @@ body.nav-locked {
     bottom: 0;
     width: min(82vw, 300px);
     height: 100dvh;
+    visibility: hidden;
     transform: translateX(-102%);
-    transition: transform 0.36s var(--ease);
+    transition: transform 0.36s var(--ease), visibility 0s linear 0.36s;
     z-index: 70;
     box-shadow: 28px 0 70px -30px rgba(0, 0, 0, 0.95);
   }
 
   .app-shell.nav-open .sidebar {
+    visibility: visible;
     transform: none;
+    transition: transform 0.36s var(--ease), visibility 0s;
   }
 
   .nav-backdrop {

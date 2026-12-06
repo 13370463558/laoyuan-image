@@ -192,6 +192,15 @@
     return '';
   }
 
+  const CSRF_FAILURE_DETAILS = new Set([
+    'csrf_failed',
+    'csrf token missing or invalid',
+  ]);
+
+  function isCsrfFailure(detail) {
+    return CSRF_FAILURE_DETAILS.has(detail);
+  }
+
   async function api(path, options = {}) {
     const { allow401 = false, ...rest } = options;
     const method = (rest.method || 'GET').toUpperCase();
@@ -230,8 +239,9 @@
     if (!response.ok) {
       const detail = readDetail(payload) || `http_${response.status}`;
       if (response.status === 401 && !allow401) handleUnauthorized();
-      if (response.status === 403 && detail === 'password_change_required' && !allow401) {
-        handlePasswordGate();
+      if (response.status === 403 && !allow401) {
+        if (detail === 'password_change_required') handlePasswordGate();
+        else if (isCsrfFailure(detail)) handleCsrfFailure();
       }
       throw new ApiError(response.status, detail);
     }
@@ -243,6 +253,15 @@
      View switching
      ---------------------------------------------------------- */
 
+  function compactLayout() {
+    return window.matchMedia('(max-width: 960px)').matches;
+  }
+
+  function syncSidebarInert(open) {
+    if (!els.sidebar) return;
+    els.sidebar.inert = compactLayout() && !open;
+  }
+
   function setNavOpen(open) {
     if (!els.appShell) return;
     const visible = Boolean(open) && !els.viewApp.hidden;
@@ -250,6 +269,7 @@
     if (els.navBackdrop) els.navBackdrop.hidden = !visible;
     if (els.menuBtn) els.menuBtn.setAttribute('aria-expanded', String(visible));
     document.body.classList.toggle('nav-locked', visible);
+    syncSidebarInert(visible);
   }
 
   function closeNav() {
@@ -309,7 +329,7 @@
     showView('login');
     hideLoginMessages();
     setInvalid([els.loginUsername, els.loginPassword], false);
-    if (username) els.loginUsername.value = username;
+    els.loginUsername.value = username || '';
     els.loginPassword.value = '';
     els.loginSubmit.disabled = false;
     els.togglePassword.setAttribute('aria-pressed', 'false');
@@ -359,6 +379,12 @@
     }
     state.user.must_change_password = true;
     showChangePassword();
+  }
+
+  function handleCsrfFailure() {
+    if (!state.user && els.viewLogin.hidden === false) return;
+    state.user = null;
+    showLogin({ notice: '登录状态校验失败，请重新登录。' });
   }
 
   /* ----------------------------------------------------------
@@ -522,6 +548,8 @@
     'invalid credentials': '用户名或密码不正确。',
     'too many login attempts': '尝试次数过多，请 15 分钟后再试。',
     network_error: '无法连接服务器，请检查网络后重试。',
+    csrf_failed: '登录状态校验失败，请重新登录。',
+    'csrf token missing or invalid': '登录状态校验失败，请重新登录。',
   };
 
   const CHANGE_MESSAGES = {
@@ -530,6 +558,8 @@
     'new password must differ': '新密码不能与当前密码相同。',
     password_change_required: '请先更新密码。',
     network_error: '无法连接服务器，请检查网络后重试。',
+    csrf_failed: '登录状态校验失败，请重新登录。',
+    'csrf token missing or invalid': '登录状态校验失败，请重新登录。',
   };
 
   function messageFor(error, table) {
@@ -651,6 +681,7 @@
         showLogin({ notice: '登录状态已失效，请重新登录。' });
         return;
       }
+      if (isCsrfFailure(error.detail)) return; // api() already routed back to login
       showChangeError(messageFor(error, CHANGE_MESSAGES));
       if (error.detail === 'old password incorrect') {
         setInvalid([els.oldPassword], true);
@@ -671,6 +702,8 @@
     } catch (error) {
       if (error.status === 401) {
         showLogin({ notice: '已退出登录。' });
+      } else if (isCsrfFailure(error.detail)) {
+        // api() already moved the UI back to the login view.
       } else {
         toast(messageFor(error, LOGIN_MESSAGES));
       }
@@ -729,6 +762,7 @@
   window.addEventListener('hashchange', onHashChange);
   window.addEventListener('resize', () => {
     if (window.innerWidth > 960) closeNav();
+    else syncSidebarInert(els.appShell.classList.contains('nav-open'));
   });
 
   /* ----------------------------------------------------------

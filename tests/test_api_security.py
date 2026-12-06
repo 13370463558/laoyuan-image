@@ -98,6 +98,27 @@ def test_security_headers(client):
     _assert_security_headers(unauthorized)
 
 
+def test_spa_static_routes(client):
+    index = client.get("/")
+    assert index.status_code == 200
+    assert index.headers["content-type"].startswith("text/html")
+    assert "Laoyuan Image" in index.text
+    _assert_security_headers(index)
+
+    script = client.get("/app.js")
+    assert script.status_code == 200
+    assert script.headers["content-type"].startswith("text/javascript")
+
+    stylesheet = client.get("/style.css")
+    assert stylesheet.status_code == 200
+    assert stylesheet.headers["content-type"].startswith("text/css")
+
+    # The top-level static routes must not shadow the API namespace.
+    unauthorized = client.get("/api/auth/me")
+    assert unauthorized.status_code == 401
+    assert unauthorized.headers["content-type"].startswith("application/json")
+
+
 def test_mutating_api_requires_csrf(user_client):
     response = user_client.post(
         "/api/creations", json={"generation_id": "x"}
