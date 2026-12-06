@@ -145,6 +145,10 @@
     lightboxCaption: $('#lightboxCaption'),
     lightboxClose: $('#lightboxClose'),
     lightboxDownload: $('#lightboxDownload'),
+    lightboxPrev: $('#lightboxPrev'),
+    lightboxNext: $('#lightboxNext'),
+    lightboxCounter: $('#lightboxCounter'),
+    lightboxHint: $('#lightboxHint'),
   };
 
   let toastTimer = 0;
@@ -334,6 +338,7 @@
     const { notice = '', error = '', username = '', focus = 'username' } = options;
     state.user = null;
     state.route = null;
+    resetDrawForNewUser();
     showView('login');
     hideLoginMessages();
     setInvalid([els.loginUsername, els.loginPassword], false);
@@ -511,6 +516,7 @@
 
     const page = el('section', 'page');
     page.dataset.route = route.path.slice(1);
+    page.classList.add(`page--${route.path.slice(1)}`);
     page.setAttribute('aria-labelledby', 'pageTitle');
 
     const head = el('header', 'page-head');
@@ -643,11 +649,14 @@
     submitting: false,
     saved: new Set(),
     shared: new Set(),
+    savedGroup: false,
+    sharedGroup: false,
     quota: null,
   };
 
   let lightboxTarget = null;
   let lightboxReturnFocus = null;
+  let lightboxState = null;
 
   function drawIcon(name) {
     const span = el('span', 'draw-icon');
@@ -724,6 +733,91 @@
     } catch {
       /* storage can be unavailable; the page still works in-session */
     }
+  }
+
+  function drawIndexKey(generationId, kind) {
+    const owner = state.user && state.user.id ? state.user.id : 'anon';
+    return `ly.draw.${kind}.${owner}.${generationId}`;
+  }
+
+  function readDrawIndexes(generationId, kind) {
+    try {
+      const raw = window.localStorage.getItem(drawIndexKey(generationId, kind));
+      const parsed = raw ? JSON.parse(raw) : [];
+      if (!Array.isArray(parsed)) return [];
+      return parsed
+        .map((value) => Number(value))
+        .filter((value) => Number.isInteger(value) && value >= 0 && value < 100);
+    } catch {
+      return [];
+    }
+  }
+
+  function writeDrawIndexes(generationId, kind, values) {
+    try {
+      window.localStorage.setItem(
+        drawIndexKey(generationId, kind),
+        JSON.stringify(Array.from(values).sort((a, b) => a - b)),
+      );
+    } catch {
+      /* best effort only */
+    }
+  }
+
+  function clearDrawIndexes(generationId) {
+    try {
+      window.localStorage.removeItem(drawIndexKey(generationId, 'saved'));
+      window.localStorage.removeItem(drawIndexKey(generationId, 'shared'));
+    } catch {
+      /* best effort only */
+    }
+  }
+
+  function loadDrawIndexes(generationId) {
+    draw.saved = new Set(readDrawIndexes(generationId, 'saved'));
+    draw.shared = new Set(readDrawIndexes(generationId, 'shared'));
+    draw.savedGroup = false;
+    draw.sharedGroup = false;
+  }
+
+  function persistDrawIndexes(generationId) {
+    writeDrawIndexes(generationId, 'saved', draw.saved);
+    writeDrawIndexes(generationId, 'shared', draw.shared);
+  }
+
+  function resetDrawForNewUser() {
+    stopPolling();
+    for (const ref of draw.refs) {
+      try {
+        URL.revokeObjectURL(ref.url);
+      } catch {
+        /* already gone */
+      }
+    }
+    draw.refs = [];
+    draw.values.prompt = '';
+    draw.current = null;
+    draw.saved = new Set();
+    draw.shared = new Set();
+    draw.savedGroup = false;
+    draw.sharedGroup = false;
+    draw.renderedKey = '';
+    draw.loadingId = '';
+    draw.quota = null;
+    draw.submitting = false;
+
+    const ui = draw.els;
+    if (ui.prompt) ui.prompt.value = '';
+    if (ui.counter) {
+      ui.counter.textContent = '0 / 2000';
+      ui.counter.classList.remove('is-warn');
+    }
+    if (ui.refSlots) {
+      hideRefAlert();
+      renderReferences();
+    }
+    if (ui.stageBody) renderStage();
+    if (ui.submit) updateSubmitAvailability();
   }
 
   function drawErrorMessage(error, fallback) {
@@ -1017,9 +1111,15 @@
     input.multiple = true;
     input.tabIndex = -1;
 
-    const alert = el('p', 'ref-alert');
+    const alert = el('div', 'ref-alert');
     alert.hidden = true;
-    alert.setAttribute('role', 'status');
+    const alertText = el('p', 'ref-alert-text');
+    alertText.setAttribute('role', 'status');
+    const alertAction = el('button', 'ref-alert-action', '清空参考图');
+    alertAction.type = 'button';
+    alertAction.hidden = true;
+    alertAction.addEventListener('click', clearReferenceFiles);
+    alert.append(alertText, alertAction);
 
     zone.append(slots, meta, input);
     field.append(label, zone, alert);
@@ -1050,20 +1150,30 @@
       addReferenceFiles(event.dataTransfer ? event.dataTransfer.files : null);
     });
 
-    clear.addEventListener('click', () => {
-      for (const ref of draw.refs) URL.revokeObjectURL(ref.url);
-      draw.refs = [];
-      hideRefAlert();
-      renderReferences();
-    });
+    clear.addEventListener('click', clearReferenceFiles);
 
     draw.els.refSlots = slots;
     draw.els.refTally = tally;
     draw.els.refClear = clear;
     draw.els.refInput = input;
     draw.els.refAlert = alert;
+    draw.els.refAlertText = alertText;
+    draw.els.refAlertAction = alertAction;
     renderReferences();
     return field;
+  }
+
+  function clearReferenceFiles() {
+    for (const ref of draw.refs) {
+      try {
+        URL.revokeObjectURL(ref.url);
+      } catch {
+        /* already gone */
+      }
+    }
+    draw.refs = [];
+    hideRefAlert();
+    renderReferences();
   }
 
   function renderReferences() {
@@ -1103,10 +1213,11 @@
     if (ui.refClear) ui.refClear.hidden = draw.refs.length === 0;
   }
 
-  function showRefAlert(message) {
+  function showRefAlert(message, allowClear) {
     const alert = draw.els.refAlert;
     if (!alert) return;
-    alert.textContent = message;
+    if (draw.els.refAlertText) draw.els.refAlertText.textContent = message;
+    if (draw.els.refAlertAction) draw.els.refAlertAction.hidden = !allowClear;
     alert.hidden = false;
     window.clearTimeout(draw.refAlertTimer);
     draw.refAlertTimer = window.setTimeout(hideRefAlert, 5000);
@@ -1117,7 +1228,8 @@
     const alert = draw.els.refAlert;
     if (!alert) return;
     alert.hidden = true;
-    alert.textContent = '';
+    if (draw.els.refAlertText) draw.els.refAlertText.textContent = '';
+    if (draw.els.refAlertAction) draw.els.refAlertAction.hidden = true;
   }
 
   function addReferenceFiles(fileList) {
@@ -1158,7 +1270,7 @@
       message = '只能上传图片文件，其他文件已忽略。';
     }
     if (message) {
-      showRefAlert(message);
+      showRefAlert(message, draw.refs.length > 0);
       toast(message);
     } else if (added.length) {
       hideRefAlert();
@@ -1330,6 +1442,29 @@
     return wrap;
   }
 
+  function armResultAction(button, labelEl, baseLabel, confirmLabel, run) {
+    let armed = false;
+    let timer = 0;
+    const disarm = () => {
+      armed = false;
+      button.classList.remove('is-confirm');
+      labelEl.textContent = baseLabel;
+    };
+    button.addEventListener('click', () => {
+      if (!armed) {
+        armed = true;
+        button.classList.add('is-confirm');
+        labelEl.textContent = confirmLabel;
+        window.clearTimeout(timer);
+        timer = window.setTimeout(disarm, 3200);
+        return;
+      }
+      window.clearTimeout(timer);
+      disarm();
+      run();
+    });
+  }
+
   function buildResultCard(generation, index, result) {
     const card = el('article', 'result-card');
     card.style.setProperty('--ar', aspectFor(generation.size));
@@ -1353,12 +1488,7 @@
     const zoom = el('span', 'result-zoom', '查看大图');
     media.append(img, badge, zoom);
     media.addEventListener('click', () => {
-      openLightbox(
-        result.url,
-        `${String(generation.prompt || '').slice(0, 120)} · 第 ${index + 1} 张`,
-        generation,
-        index,
-      );
+      openLightbox(generation, index);
     });
 
     const actionFor = (name, label, title) => {
@@ -1383,6 +1513,12 @@
       save.button.classList.add('is-saved');
       save.button.disabled = true;
       save.labelEl.textContent = '已保存';
+    } else if (draw.savedGroup) {
+      save.labelEl.textContent = '再存';
+      save.button.title = '这组已有保存记录，再次保存会新建一条';
+      armResultAction(save.button, save.labelEl, '再存', '确认', () =>
+        saveResult(generation, index, save.button, save.labelEl),
+      );
     } else {
       save.button.addEventListener('click', () =>
         saveResult(generation, index, save.button, save.labelEl),
@@ -1393,6 +1529,12 @@
       share.button.classList.add('is-shared');
       share.button.disabled = true;
       share.labelEl.textContent = '已分享';
+    } else if (draw.sharedGroup) {
+      share.labelEl.textContent = '再分享';
+      share.button.title = '这组可能已经分享过，再次分享会新建一条';
+      armResultAction(share.button, share.labelEl, '再分享', '确认', () =>
+        shareResult(generation, index, share.button, share.labelEl),
+      );
     } else {
       share.button.addEventListener('click', () =>
         shareResult(generation, index, share.button, share.labelEl),
@@ -1426,14 +1568,12 @@
 
   function buildFailure(generation) {
     const card = el('div', 'fail-card');
+    const detail = String(generation.error || '模型没有返回可用的结果。').slice(0, 300);
     card.append(
       el('p', 'eyebrow', 'GENERATION FAILED'),
       el('h3', 'fail-title', '这次生成没有完成'),
-      el(
-        'p',
-        'fail-detail',
-        String(generation.error || '模型没有返回可用的结果。').slice(0, 300),
-      ),
+      el('p', 'fail-note', '模型服务这次没有返回可用的图像。可以直接重试；如果反复失败，请稍后再试。'),
+      el('p', 'fail-detail', `技术信息：${detail}`),
     );
     const actions = el('div', 'fail-actions');
     const retry = el('button', 'action-btn action-btn--primary');
@@ -1531,11 +1671,67 @@
     return generation;
   }
 
+  function galleryPostMatchesGeneration(post, generation) {
+    if (!post || !state.user || post.user_id !== state.user.id) return false;
+    if (post.prompt !== generation.prompt) return false;
+    if (post.model !== generation.model) return false;
+    const params = post.params || {};
+    if (Number(params.n || 1) !== Number(generation.n || 1)) return false;
+    for (const key of ['size', 'resolution', 'quality']) {
+      if (generation[key] && params[key] && params[key] !== generation[key]) return false;
+    }
+    if (post.created_at && generation.created_at) {
+      if (Number(post.created_at) + 120 < Number(generation.created_at)) return false;
+    }
+    return true;
+  }
+
+  async function fetchGenerationUsage(generation) {
+    const usage = { savedGroup: false, sharedGroup: false };
+    if (!generation || !generation.id || !state.user) return usage;
+    const [creations, gallery] = await Promise.allSettled([
+      api('/api/creations?limit=100'),
+      api('/api/gallery?limit=100'),
+    ]);
+    if (creations.status === 'fulfilled') {
+      const items = (creations.value && creations.value.items) || [];
+      usage.savedGroup = items.some((item) => item.generation_id === generation.id);
+    }
+    if (gallery.status === 'fulfilled') {
+      const items = (gallery.value && gallery.value.items) || [];
+      usage.sharedGroup = items.some((post) => galleryPostMatchesGeneration(post, generation));
+    }
+    return usage;
+  }
+
+  function applyGenerationUsage(generation, usage) {
+    draw.savedGroup = Boolean(usage.savedGroup);
+    draw.sharedGroup = Boolean(usage.sharedGroup);
+    if (generation.results && generation.results.length === 1) {
+      if (draw.savedGroup) draw.saved.add(0);
+      if (draw.sharedGroup) draw.shared.add(0);
+    }
+    if (draw.saved.size || draw.shared.size) persistDrawIndexes(generation.id);
+  }
+
+  async function syncDrawUsage(generation) {
+    if (!generation || generation.status !== 'succeeded') return;
+    if (!generation.results || !generation.results.length) return;
+    const previousSaved = draw.savedGroup;
+    const previousShared = draw.sharedGroup;
+    const usage = await fetchGenerationUsage(generation);
+    if (!draw.current || draw.current.id !== generation.id) return;
+    applyGenerationUsage(generation, usage);
+    if (previousSaved !== draw.savedGroup || previousShared !== draw.sharedGroup) {
+      draw.renderedKey = '';
+      renderStage();
+    }
+  }
+
   function beginGeneration(generation) {
     const previousId = draw.current ? draw.current.id : null;
     if (previousId !== generation.id) {
-      draw.saved.clear();
-      draw.shared.clear();
+      loadDrawIndexes(generation.id);
     }
     stopPolling();
     draw.current = generation;
@@ -1597,6 +1793,8 @@
         body: JSON.stringify({ generation_id: generation.id, index }),
       });
       draw.saved.add(index);
+      draw.savedGroup = true;
+      persistDrawIndexes(generation.id);
       button.classList.add('is-saved');
       labelEl.textContent = '已保存';
       toast('已保存到我的创作');
@@ -1615,6 +1813,8 @@
         body: JSON.stringify({ generation_id: generation.id, index }),
       });
       draw.shared.add(index);
+      draw.sharedGroup = true;
+      persistDrawIndexes(generation.id);
       button.classList.add('is-shared');
       labelEl.textContent = '已分享';
       toast('已分享到画廊');
@@ -1630,12 +1830,15 @@
       await api(`/api/generations/${encodeURIComponent(generation.id)}`, {
         method: 'DELETE',
       });
+      clearDrawIndexes(generation.id);
       if (draw.current && draw.current.id === generation.id) {
         stopPolling();
         draw.current = null;
         draw.renderedKey = '';
-        draw.saved.clear();
-        draw.shared.clear();
+        draw.saved = new Set();
+        draw.shared = new Set();
+        draw.savedGroup = false;
+        draw.sharedGroup = false;
         storeGenerationId('');
         renderStage();
         updateSubmitAvailability();
@@ -1730,8 +1933,10 @@
         stopPolling();
         draw.current = null;
         draw.renderedKey = '';
-        draw.saved.clear();
-        draw.shared.clear();
+        draw.saved = new Set();
+        draw.shared = new Set();
+        draw.savedGroup = false;
+        draw.sharedGroup = false;
         storeGenerationId('');
         renderStage();
         updateSubmitAvailability();
@@ -1746,10 +1951,19 @@
   function restoreLastGeneration() {
     const id = storedGenerationId();
     if (!id || draw.loadingId) return;
+    const ownerId = state.user && state.user.id;
     draw.loadingId = id;
     api(`/api/generations/${encodeURIComponent(id)}`)
-      .then((generation) => {
+      .then(async (generation) => {
         if (!draw.els.stageBody || !draw.els.stageBody.isConnected) return;
+        loadDrawIndexes(generation.id);
+        if (generation.status === 'succeeded' && generation.results.length) {
+          const usage = await fetchGenerationUsage(generation);
+          if (!state.user || state.user.id !== ownerId) return;
+          if (draw.current && draw.current.id !== generation.id) return;
+          if (!draw.els.stageBody || !draw.els.stageBody.isConnected) return;
+          applyGenerationUsage(generation, usage);
+        }
         draw.current = generation;
         draw.renderedKey = '';
         renderStage();
@@ -1798,16 +2012,40 @@
     downloadUrl(result.url, downloadFilename(generation, index));
   }
 
-  function openLightbox(url, caption, generation, index) {
-    if (!els.lightbox || !url) return;
+  function renderLightbox() {
+    if (!lightboxState || !els.lightboxImage) return;
+    const { generation, index } = lightboxState;
+    const results = generation.results || [];
+    const result = results[index];
+    if (!result) return;
+    const total = results.length;
+    const prompt = String(generation.prompt || '').slice(0, 110);
+    els.lightboxImage.src = result.url;
+    els.lightboxImage.alt = `${prompt} · 第 ${index + 1} 张`;
+    els.lightboxCaption.textContent = `${prompt} · 第 ${index + 1} 张`;
+    if (els.lightboxCounter) els.lightboxCounter.textContent = `${pad2(index + 1)} / ${pad2(total)}`;
+    if (els.lightboxHint) els.lightboxHint.textContent = total > 1 ? 'Esc 关闭 · ← → 切换' : 'Esc 关闭';
+    if (els.lightboxPrev) els.lightboxPrev.hidden = total < 2;
+    if (els.lightboxNext) els.lightboxNext.hidden = total < 2;
     lightboxTarget = {
-      url,
+      url: result.url,
       filename: downloadFilename(generation, index),
     };
+  }
+
+  function stepLightbox(delta) {
+    if (!lightboxState) return;
+    const total = (lightboxState.generation.results || []).length;
+    if (total < 2) return;
+    lightboxState.index = (lightboxState.index + delta + total) % total;
+    renderLightbox();
+  }
+
+  function openLightbox(generation, index) {
+    if (!els.lightbox || !generation || !generation.results[index]) return;
+    lightboxState = { generation, index };
     lightboxReturnFocus = document.activeElement;
-    els.lightboxImage.src = url;
-    els.lightboxImage.alt = caption;
-    els.lightboxCaption.textContent = caption;
+    renderLightbox();
     els.lightbox.hidden = false;
     document.body.classList.add('lightbox-open');
     els.lightboxClose.focus({ preventScroll: true });
@@ -1818,6 +2056,10 @@
     els.lightbox.hidden = true;
     els.lightboxImage.src = '';
     els.lightboxCaption.textContent = '';
+    if (els.lightboxCounter) els.lightboxCounter.textContent = '';
+    if (els.lightboxPrev) els.lightboxPrev.hidden = true;
+    if (els.lightboxNext) els.lightboxNext.hidden = true;
+    lightboxState = null;
     lightboxTarget = null;
     document.body.classList.remove('lightbox-open');
     if (lightboxReturnFocus && lightboxReturnFocus.isConnected) {
@@ -1829,9 +2071,6 @@
   /* ---- View entry -------------------------------------------- */
 
   function renderDrawView(body) {
-    const page = body.closest('.page');
-    if (page) page.classList.add('page--draw');
-
     draw.els = {};
     draw.renderedKey = '';
     if (
@@ -1840,10 +2079,7 @@
       draw.current.user_id &&
       draw.current.user_id !== state.user.id
     ) {
-      stopPolling();
-      draw.current = null;
-      draw.saved.clear();
-      draw.shared.clear();
+      resetDrawForNewUser();
     }
 
     const layout = el('div', 'draw-layout');
@@ -1857,6 +2093,7 @@
 
     if (draw.current) {
       if (isActiveStatus(draw.current.status)) startPolling(2000);
+      else syncDrawUsage(draw.current);
     } else {
       restoreLastGeneration();
     }
@@ -2090,11 +2327,23 @@
     item.addEventListener('click', closeNav);
   }
   document.addEventListener('keydown', (event) => {
-    if (event.key !== 'Escape') return;
     if (els.lightbox && !els.lightbox.hidden) {
-      closeLightbox();
-      return;
+      if (event.key === 'Escape') {
+        closeLightbox();
+        return;
+      }
+      if (event.key === 'ArrowLeft') {
+        event.preventDefault();
+        stepLightbox(-1);
+        return;
+      }
+      if (event.key === 'ArrowRight') {
+        event.preventDefault();
+        stepLightbox(1);
+        return;
+      }
     }
+    if (event.key !== 'Escape') return;
     closeNav();
   });
 
@@ -2102,6 +2351,8 @@
     if (event.target === els.lightbox) closeLightbox();
   });
   els.lightboxClose.addEventListener('click', closeLightbox);
+  els.lightboxPrev.addEventListener('click', () => stepLightbox(-1));
+  els.lightboxNext.addEventListener('click', () => stepLightbox(1));
   els.lightboxDownload.addEventListener('click', () => {
     if (lightboxTarget) downloadUrl(lightboxTarget.url, lightboxTarget.filename);
   });
