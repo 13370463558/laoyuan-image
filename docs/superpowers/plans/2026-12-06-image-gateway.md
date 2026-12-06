@@ -712,6 +712,42 @@ def test_publish_generation_index_selects_second_image(user_client, succeeded_ge
 
 ---
 
+## 任务 12c：管理统计补充
+
+**文件：**
+- 修改：`app/users.py`
+- 修改：`app/admin.py`
+- 修改：`tests/test_users.py`
+
+- [ ] **步骤 1：编写失败的测试**
+
+在 `tests/test_users.py` 增加：
+```python
+def test_list_users_includes_today_usage(admin_client, db_path):
+    # 给某个用户写今日 usage 12 张，GET /api/admin/users 返回该用户 used_today == 12
+```
+在 `tests/test_users.py` 增加：
+```python
+def test_stats_includes_failed_count(admin_client, db_path):
+    # 插入一条 status='failed' 的 generation，GET /api/admin/stats 返回 failed == 1
+```
+
+- [ ] **步骤 2：运行测试验证失败**
+
+运行：`.venv/bin/pytest tests/test_users.py -v`
+预期：FAIL。
+
+- [ ] **步骤 3：实现**
+
+- `users.list_users(db_path, today=None)`：查询 `usage` 表当天 `user_id -> images` 映射，给每个用户加 `used_today`（无记录为 0）。
+- `admin.stats` 增加 `failed` 字段：`SELECT COUNT(*) FROM generations WHERE status='failed'`。
+- 保持既有字段不变。
+
+- [ ] **步骤 4：运行测试验证通过**
+
+运行：`.venv/bin/pytest tests/test_users.py -v`
+预期：PASS。
+
 ## 任务 13：管理后台（designer）
 
 **文件：**
