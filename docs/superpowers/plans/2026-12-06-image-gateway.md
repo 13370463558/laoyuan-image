@@ -590,6 +590,43 @@ def test_mutating_api_requires_csrf(user_client):
 
 ---
 
+## 任务 10b：配额摘要 API
+
+**文件：**
+- 修改：`app/generation.py`
+- 修改：`tests/test_generation.py`
+
+- [ ] **步骤 1：编写失败的测试**
+
+在 `tests/test_generation.py` 增加：
+```python
+def test_quota_summary_returns_limit_used_and_remaining(user_client):
+    r = user_client.get("/api/generations/quota")
+    assert r.status_code == 200
+    data = r.json()
+    assert data["daily_limit"] == 50
+    assert data["used_today"] == 0
+    assert data["remaining_today"] == 50
+```
+再增加一个用例：向 `usage` 表写入今日 12 张后，`used_today == 12`、`remaining_today == 38`。
+
+- [ ] **步骤 2：运行测试验证失败**
+
+运行：`.venv/bin/pytest tests/test_generation.py::test_quota_summary_returns_limit_used_and_remaining -v`
+预期：FAIL，404。
+
+- [ ] **步骤 3：实现 `GET /api/generations/quota`**
+
+在 `app/generation.py` 的 generation router 增加只读路由（`Depends(auth.get_current_user)`，无需 CSRF）：
+- 查当前用户 `daily_image_limit`。
+- 用 `db.usage_day()` 查 `usage` 表今日 `images`（没有则为 0）。
+- 返回 `{"daily_limit": int, "used_today": int, "remaining_today": max(0, daily_limit - used_today)}`。
+
+- [ ] **步骤 4：运行测试验证通过**
+
+运行：`.venv/bin/pytest tests/test_generation.py -v`
+预期：PASS。
+
 ## 任务 11：画图页（designer）
 
 **文件：**
