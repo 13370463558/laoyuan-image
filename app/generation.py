@@ -48,6 +48,10 @@ class QuotaExceeded(Exception):
     """Raised when a request would exceed the user's daily image quota."""
 
 
+class UserUnavailable(Exception):
+    """Raised when the submitting user is missing or not active."""
+
+
 @dataclass
 class GenerationRequest:
     prompt: str
@@ -220,19 +224,19 @@ class GenerationService:
             raise ValueError("too many reference images")
 
         generation_id = secrets.token_hex(16)
-        reference_paths = self._save_reference_uploads(
-            user_id, generation_id, reference_uploads
-        )
         day = db.usage_day()
         now = int(time.time())
         try:
+            reference_paths = self._save_reference_uploads(
+                user_id, generation_id, reference_uploads
+            )
             with db.transaction(self.db_path) as conn:
                 user = conn.execute(
                     "SELECT daily_image_limit, status FROM users WHERE id = ?",
                     (user_id,),
                 ).fetchone()
                 if user is None or user[1] != "active":
-                    raise ValueError("user not available")
+                    raise UserUnavailable()
                 used_row = conn.execute(
                     "SELECT images FROM usage WHERE user_id = ? AND day = ?",
                     (user_id, day),
@@ -357,24 +361,33 @@ class GenerationService:
             raise MCPError("MCP generate_image returned no images")
 
         result_paths = []
-        for index, data in enumerate(images):
-            saved = storage.save_generation_image(
-                self.data_dir,
-                user_id,
-                generation_id,
-                index,
-                data,
-                self.max_upload_mb,
+        try:
+            for index, data in enumerate(images):
+                saved = storage.save_generation_image(
+                    self.data_dir,
+                    user_id,
+                    generation_id,
+                    index,
+                    data,
+                    self.max_upload_mb,
+                )
+                result_paths.append(
+                    saved.file_path.relative_to(self.data_dir.resolve()).as_posix()
+                )
+            updated = db.execute(
+                self.db_path,
+                "UPDATE generations SET status = 'succeeded', error = NULL, "
+                "result_files = ?, finished_at = ? WHERE id = ? AND status = 'running'",
+                (json.dumps(result_paths), int(time.time()), generation_id),
             )
-            result_paths.append(
-                saved.file_path.relative_to(self.data_dir.resolve()).as_posix()
-            )
-        db.execute(
-            self.db_path,
-            "UPDATE generations SET status = 'succeeded', error = NULL, "
-            "result_files = ?, finished_at = ? WHERE id = ? AND status = 'running'",
-            (json.dumps(result_paths), int(time.time()), generation_id),
-        )
+        except BaseException:
+            self._purge_generation_files(user_id, generation_id)
+            raise
+        if updated != 1:
+            self._purge_generation_files(user_id, generation_id)
+            return
+        if len(result_paths) < int(n):
+            self._audit_partial(generation_id, user_id, int(n), len(result_paths))
 
     # -- refunds -----------------------------------------------------------
     def refund_quota(self, generation_id, error=None):
@@ -515,10 +528,24 @@ class GenerationService:
         except ValueError:
             return None
 
-    # -- deletion ----------------------------------------------------------
-    def delete_generation(self, generation):
-        generation_id = generation["id"]
-        for index, relative in enumerate(self._result_files(generation_id)):
+    def _purge_generation_files(self, user_id, generation_id):
+        """Remove every file a failed save attempt may have left behind."""
+        try:
+            image_dir = storage.safe_join(
+                self.data_dir, "images", str(user_id), str(generation_id)
+            )
+            thumbs_dir = storage.safe_join(self.data_dir, "thumbs")
+        except ValueError:
+            return
+        shutil.rmtree(image_dir, ignore_errors=True)
+        for path in thumbs_dir.glob(f"{generation_id}_*"):
+            try:
+                path.unlink()
+            except OSError:
+                logger.warning("could not remove %s", path)
+
+    def _remove_result_files(self, generation_id, files):
+        for index, relative in enumerate(files):
             try:
                 paths = (
                     storage.safe_join(self.data_dir, relative),
@@ -535,6 +562,30 @@ class GenerationService:
                     pass
                 except OSError:
                     logger.warning("could not remove %s", path)
+
+    def _audit_partial(self, generation_id, user_id, expected, actual):
+        detail = f"expected={expected} actual={actual} shortfall={expected - actual}"
+        try:
+            db.execute(
+                self.db_path,
+                "INSERT INTO audit_log (id, actor_id, action, target, detail, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    secrets.token_hex(16),
+                    user_id,
+                    "generation_partial",
+                    generation_id,
+                    detail,
+                    int(time.time()),
+                ),
+            )
+        except Exception:  # noqa: BLE001 - audit must not fail the generation
+            logger.exception("could not record partial generation %s", generation_id)
+
+    # -- deletion ----------------------------------------------------------
+    def delete_generation(self, generation):
+        generation_id = generation["id"]
+        self._remove_result_files(generation_id, self._result_files(generation_id))
         shutil.rmtree(
             self._upload_dir(generation["user_id"], generation_id),
             ignore_errors=True,
@@ -606,6 +657,8 @@ async def submit_generation(
         generation_id = await service.submit(user["id"], req, uploads)
     except QuotaExceeded:
         raise HTTPException(status_code=429, detail="daily quota exceeded")
+    except UserUnavailable:
+        raise HTTPException(status_code=403, detail="user not available")
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     return {"id": generation_id, "status": "queued"}

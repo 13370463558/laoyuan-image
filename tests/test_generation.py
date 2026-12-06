@@ -216,6 +216,92 @@ async def test_restart_marks_running_failed_and_refunds(db_path):
         await service.stop()
 
 
+@pytest.mark.asyncio
+async def test_invalid_reference_upload_leaves_no_files(db_path, sample_png_bytes):
+    from app.generation import GenerationRequest
+
+    _prepare_db(db_path)
+    service = _service(db_path, FakeMCP([]))
+    with pytest.raises(ValueError):
+        await service.submit(
+            "u-carol",
+            GenerationRequest(prompt="refs", model=MODEL, n=1),
+            [("ok.png", sample_png_bytes), ("bad.png", b"not an image")],
+        )
+    uploads = db_path.parent / "uploads"
+    assert not [path for path in uploads.rglob("*") if path.is_file()]
+    assert _usage(db_path, "u-carol") == 0
+
+
+@pytest.mark.asyncio
+async def test_missing_user_is_unavailable(db_path):
+    from app.generation import GenerationRequest, UserUnavailable
+
+    _prepare_db(db_path)
+    service = _service(db_path, FakeMCP([]))
+    with pytest.raises(UserUnavailable):
+        await service.submit(
+            "u-missing",
+            GenerationRequest(prompt="who", model=MODEL, n=1),
+            [],
+        )
+
+
+@pytest.mark.asyncio
+async def test_partial_save_failure_cleans_files_and_refunds(db_path, sample_png_bytes):
+    from app.generation import GenerationRequest
+
+    _prepare_db(db_path)
+    fake = FakeMCP([sample_png_bytes, b"not an image"])
+    service = _service(db_path, fake)
+    await service.start()
+    try:
+        generation_id = await service.submit(
+            "u-carol",
+            GenerationRequest(prompt="two images", model=MODEL, n=2),
+            [],
+        )
+        status, error, result_files, _n = await _wait_terminal(db_path, generation_id)
+        assert status == "failed"
+        assert "not an image" in (error or "")
+        assert result_files is None
+        assert _usage(db_path, "u-carol") == 0
+
+        image_dir = db_path.parent / "images" / "u-carol" / generation_id
+        assert not [path for path in image_dir.rglob("*") if path.is_file()]
+        assert not list((db_path.parent / "thumbs").glob(f"{generation_id}_*"))
+    finally:
+        await service.stop()
+
+
+@pytest.mark.asyncio
+async def test_partial_success_records_audit_without_refund(db_path, sample_png_bytes):
+    from app import db
+    from app.generation import GenerationRequest
+
+    _prepare_db(db_path)
+    service = _service(db_path, FakeMCP([sample_png_bytes]))
+    await service.start()
+    try:
+        generation_id = await service.submit(
+            "u-carol",
+            GenerationRequest(prompt="one of two", model=MODEL, n=2),
+            [],
+        )
+        status, error, _result_files, _n = await _wait_terminal(db_path, generation_id)
+        assert status == "succeeded", error
+        assert _usage(db_path, "u-carol") == 2
+        rows = db.query(
+            db_path,
+            "SELECT detail FROM audit_log WHERE action = 'generation_partial' "
+            "AND target = ?",
+            (generation_id,),
+        )
+        assert rows and "expected=2 actual=1" in rows[0][0]
+    finally:
+        await service.stop()
+
+
 @pytest.fixture
 def user_client(client, db_path):
     _insert_user(db_path)
@@ -264,24 +350,42 @@ def fake_client(db_path, sample_png_bytes):
         yield client, db_path, fake
 
 
-def test_api_submit_fetch_media_and_delete(fake_client):
-    client, db_path, _fake = fake_client
-    response = client.post(
-        "/api/generations",
-        data={"prompt": "a red fox", "model": MODEL, "n": "1"},
-        headers=_csrf(client),
-    )
-    assert response.status_code == 200
-    generation_id = response.json()["id"]
-    assert response.json()["status"] == "queued"
-
-    deadline = time.monotonic() + 5
+def _wait_detail(client, generation_id, timeout=5.0):
+    deadline = time.monotonic() + timeout
     detail = None
     while time.monotonic() < deadline:
         detail = client.get(f"/api/generations/{generation_id}").json()
         if detail["status"] in ("succeeded", "failed"):
-            break
+            return detail
         time.sleep(0.02)
+    raise AssertionError(f"generation {generation_id} did not finish: {detail}")
+
+
+def _submit(client, prompt="a red fox", n=1):
+    response = client.post(
+        "/api/generations",
+        data={"prompt": prompt, "model": MODEL, "n": str(n)},
+        headers=_csrf(client),
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "queued"
+    return payload["id"]
+
+
+def test_api_submit_fetch_media_and_delete(fake_client):
+    client, db_path, _fake = fake_client
+    assert (
+        client.post(
+            "/api/generations",
+            data={"prompt": "no csrf", "model": MODEL, "n": "1"},
+        ).status_code
+        == 403
+    )
+
+    generation_id = _submit(client)
+
+    detail = _wait_detail(client, generation_id)
     assert detail["status"] == "succeeded", detail
     assert len(detail["results"]) == 1
     url = detail["results"][0]["url"]
@@ -306,9 +410,42 @@ def test_api_submit_fetch_media_and_delete(fake_client):
     thumb = db_path.parent / "thumbs" / f"{generation_id}_0.webp"
     assert original.exists() and thumb.exists()
 
+    assert client.delete(f"/api/generations/{generation_id}").status_code == 403
     deleted = client.delete(
         f"/api/generations/{generation_id}", headers=_csrf(client)
     )
     assert deleted.status_code == 200
     assert client.get(f"/api/generations/{generation_id}").status_code == 404
     assert not original.exists() and not thumb.exists()
+
+
+def test_list_generations_scoped_to_user(fake_client):
+    client, db_path, _fake = fake_client
+    generation_id = _submit(client)
+    _wait_detail(client, generation_id)
+
+    items = client.get("/api/generations").json()["items"]
+    assert [item["id"] for item in items] == [generation_id]
+
+    _insert_user(db_path, username="dave", user_id="u-dave")
+    login = client.post(
+        "/api/auth/login", json={"username": "dave", "password": PASSWORD}
+    )
+    assert login.status_code == 200
+    assert client.get("/api/generations").json()["items"] == []
+
+
+def test_admin_can_view_other_users_generation(fake_client):
+    client, db_path, _fake = fake_client
+    generation_id = _submit(client)
+    _wait_detail(client, generation_id)
+
+    _insert_user(db_path, username="root", user_id="u-root", role="admin")
+    login = client.post(
+        "/api/auth/login", json={"username": "root", "password": PASSWORD}
+    )
+    assert login.status_code == 200
+
+    detail = client.get(f"/api/generations/{generation_id}")
+    assert detail.status_code == 200
+    assert detail.json()["user_id"] == "u-carol"
