@@ -75,6 +75,7 @@ pytest-asyncio==0.24.*
 `app/config.py`：定义 `BASE_DIR`、`DATA_DIR`、`DEFAULTS`（按设计文档 §6.10）与 `load_config()`；缺失的 `data/config.json` 使用默认值，不自动创建。
 `app/db.py`：`connect(path)` 开启 WAL 和 `busy_timeout=5000`；`init_db(path)` 建表（按设计文档 §6.2，所有列、主键、索引）；`query(path, sql, params=())` 与 `execute(path, sql, params=())` 辅助函数。
 `app/main.py`：创建 FastAPI app；`lifespan` 中调用 `init_db`；`GET /healthz` 返回 `{"status":"ok","mcp":"unknown"}`（MCP 检查在任务 5 接入）；挂载 `app/static` 的静态文件（任务 10 再补页面）。
+`tests/conftest.py`：提供 `data_dir`（tmp_path）、`db_path`、`app`、`client`（TestClient）、`sample_png_bytes` fixture；后续任务的测试自行添加用户/生成相关夹具。
 `.gitignore`：`data/`、`.venv/`、`__pycache__/`、`.pytest_cache/`、`*.pyc`。
 
 - [ ] **步骤 4：运行测试验证通过**
@@ -137,7 +138,7 @@ def test_save_generation_image_rejects_non_image(tmp_path):
 - `copy_file(src: Path, dst: Path)`：原子写（tmp + `os.replace`）。
 - `copy_to_creations(data_dir, creation_id, src) -> SavedImage`：复制到 `data/creations/{creation_id}.png` 并生成 `data/thumbs/creation_{creation_id}.webp`。
 - `copy_to_gallery(data_dir, post_id, src) -> SavedImage`：复制到 `data/gallery/{post_id}.png` 并生成 `data/thumbs/gallery_{post_id}.webp`。
-- `cleanup(db_path: Path, data_dir: Path, retention_days: int, now: int | None = None) -> dict`：按数据库记录删除过期 `creations` 的文件与行、超过 24 小时的 `uploads` 文件、超过 24 小时且未被 creation/gallery 引用的 generation 文件；顺手删除空目录。返回删除数量统计。
+- `cleanup_files(db_path: Path, data_dir: Path, now: int | None = None) -> dict`：删除超过 24 小时的 `uploads` 文件、超过 24 小时且未被 creation/gallery 引用的 generation 文件、以及数据库中已不存在记录的孤儿文件；顺手删除空目录。返回删除数量统计。过期 `creations` 的记录与文件由任务 7 的 `cleanup_expired` 负责。
 
 - [ ] **步骤 4：运行测试验证通过**
 
@@ -430,7 +431,8 @@ def test_delete_creation_removes_file(user_client):
 - `list_creations(db_path, user_id, limit, before)`：按 saved_at 倒序；`days_left = max(0, ceil((expires_at-now)/86400))`。
 - `delete_creation(db_path, data_dir, user_id, creation_id)`：仅本人；删文件和记录。
 - 路由：`POST /api/creations`、`GET /api/creations`、`DELETE /api/creations/{id}`、`GET /media/creations/{id}`（本人或管理员）。
-- 清理任务每小时调用 `storage.cleanup` + 删除过期 creations 记录。
+- `cleanup_expired(db_path, data_dir, now=None) -> int`：删除 `expires_at < now` 的 creations 记录及文件，返回删除数量。
+- 后台清理任务每小时调用 `creations.cleanup_expired` 和 `storage.cleanup_files`。
 
 - [ ] **步骤 4：运行测试验证通过**
 
