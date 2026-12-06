@@ -219,7 +219,7 @@ FastAPI 应用
 2. 服务端校验参数、检查每日配额和并发队列长度；写入 `generations`（`queued`），并在同一事务内 `usage.images += n`（预扣）。
 3. Worker 从 `asyncio.Queue` 取任务：
    - 参考图转 data URL（每张压缩到最长边 ≤2048、≤4MB）。
-   - 调 MCP `initialize` 建立会话（进程内复用；session 失效时重建）。
+   - 每个生成任务 new 一个 `MCPClient` 并 `initialize` 建立独立会话，避免并发共享 session 串话；任务结束 `aclose()`。
    - `tools/call` → `generate_image`，参数：`prompt`、`model`、`size`、`resolution`、`quality`、`n`、`reference_images`。
    - 解析标准 MCP 结果 `{"content":[...], "isError":bool}`：优先取 content 里的 `type=image` base64；否则从 `type=text` 中提取图片 URL 并用 httpx 下载。
    - 若文本返回任务 id（`generation_result with id "..."` 或类似格式），则每 3 秒 `tools/call` → `generation_result`（参数 `{"id": "..."}`），最长 5 分钟。
