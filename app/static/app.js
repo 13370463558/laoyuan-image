@@ -299,6 +299,8 @@
     els.viewApp.hidden = name !== 'app';
     clearToast();
     closeLightbox();
+    closeAdminDialog();
+    if (adminCtx) adminCtx.alive = false;
     closeNav();
     document.body.classList.remove('nav-locked');
 
@@ -476,10 +478,14 @@
 
   function resolveRoute(options = {}) {
     let path = currentHashPath();
+    let deniedAdmin = false;
     if (!path || !routeAllowed(path)) {
+      const blocked = path ? ROUTE_MAP.get(path) : null;
+      deniedAdmin = Boolean(blocked && blocked.adminOnly && !isAdmin());
       path = '/draw';
       setHash(path, true);
     }
+    if (deniedAdmin) toast('管理后台仅对管理员开放。');
     const changed = path !== state.route;
     state.route = path;
     if (!options.force && !changed) return;
@@ -509,6 +515,8 @@
 
   function renderRoute(route) {
     if (!route) return;
+    closeAdminDialog();
+    if (adminCtx && route.path !== '/admin') adminCtx.alive = false;
 
     els.crumbCurrent.textContent = route.label;
     document.title = `${route.label} · Laoyuan Image`;
@@ -3086,6 +3094,1465 @@
     });
   }
 
+  /* ----------------------------------------------------------
+     Admin console — accounts, quota and gallery moderation
+     ---------------------------------------------------------- */
+
+  const ADMIN_ERRORS = {
+    network_error: '无法连接服务器，请检查网络后重试。',
+    invalid_input: '填写的信息格式不正确，请检查后重试。',
+    'invalid username': '用户名需要 3–32 位，不能包含空格。',
+    'username already exists': '这个用户名已经被占用，请换一个。',
+    'password too short': '密码至少需要 8 位。',
+    'invalid daily_image_limit': '每日额度需要是 0 或更大的整数。',
+    'invalid role': '角色设置不正确。',
+    'invalid status': '账号状态设置不正确。',
+    'user not found': '这个成员已经不在了，列表可能已过期。',
+    'cannot disable self': '不能停用当前登录的管理员账号。',
+    'cannot delete self': '不能删除当前登录的管理员账号。',
+    'cannot demote self': '不能更改自己的管理员角色。',
+    'at least one active admin required': '系统需要至少保留一个启用中的管理员。',
+    'gallery post not found': '这条分享已经不在了。',
+    forbidden: '没有权限进行这个操作。',
+  };
+
+  const ADMIN_ICONS = {
+    refresh:
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12a7 7 0 1 1-2.1-5"></path><path d="M19 4.5V9h-4.5"></path></svg>',
+    plus:
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M12 6v12M6 12h12"></path></svg>',
+    key:
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="3.4"></circle><path d="M10.6 10.6 19 19"></path><path d="M16 16l2-2M13.6 13.6l1.6-1.6"></path></svg>',
+    gauge:
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 17.5a8 8 0 1 1 15 0"></path><path d="M12 12.5l3-3"></path><circle cx="12" cy="12.5" r="1"></circle></svg>',
+    power:
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v8"></path><path d="M7.5 6.7a7 7 0 1 0 9 0"></path></svg>',
+    trash:
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 7.5h14"></path><path d="M9.5 7.5V5h5v2.5"></path><path d="M7 7.5l.8 11h8.4l.8-11"></path><path d="M10.5 11v4.5M13.5 11v4.5"></path></svg>',
+    eye:
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 12s3-6.5 8.5-6.5S20.5 12 20.5 12s-3 6.5-8.5 6.5S3.5 12 3.5 12Z"></path><circle cx="12" cy="12" r="2.4"></circle></svg>',
+    eyeOff:
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 12s3-6.5 8.5-6.5S20.5 12 20.5 12s-3 6.5-8.5 6.5S3.5 12 3.5 12Z"></path><path d="M4 20 20 4"></path></svg>',
+    copy:
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="8.5" y="8.5" width="11" height="11" rx="2"></rect><path d="M15.5 8.5v-2a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"></path></svg>',
+    check:
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.3 4.3L19 7.5"></path></svg>',
+    close:
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"></path></svg>',
+  };
+
+  const ADMIN_FILTERS = [
+    ['all', '全部'],
+    ['published', '已发布'],
+    ['hidden', '已隐藏'],
+  ];
+
+  let adminDialog = null;
+  let adminDialogSeq = 0;
+  let adminCtx = null;
+
+  function adminErrorMessage(error, fallback) {
+    if (!error) return fallback || '操作没有完成，请稍后再试。';
+    if (error.status === 0) return ADMIN_ERRORS.network_error;
+    return (
+      ADMIN_ERRORS[error.detail] ||
+      fallback ||
+      '操作没有完成，请稍后再试。'
+    );
+  }
+
+  function adminIcon(name) {
+    const span = el('span', 'admin-icon');
+    span.setAttribute('aria-hidden', 'true');
+    span.innerHTML = ADMIN_ICONS[name] || '';
+    return span;
+  }
+
+  function adminBadge(text, tone) {
+    return el('span', `admin-badge admin-badge--${tone || 'muted'}`, text);
+  }
+
+  function adminButton(label, options = {}) {
+    const { icon = '', tone = '', size = '', title = '', onClick = null } = options;
+    const button = el(
+      'button',
+      `admin-btn${tone ? ` admin-btn--${tone}` : ''}${
+        size === 'sm' ? ' admin-btn--sm' : ''
+      }`,
+    );
+    button.type = 'button';
+    if (title) button.title = title;
+    if (icon) button.append(adminIcon(icon));
+    button.append(el('span', 'admin-btn-label btn-label', label));
+    if (onClick) button.addEventListener('click', () => onClick(button));
+    return button;
+  }
+
+  function adminIconButton(label, icon, onClick) {
+    const button = el('button', 'admin-btn admin-btn--icon');
+    button.type = 'button';
+    button.title = label;
+    button.setAttribute('aria-label', label);
+    button.append(adminIcon(icon));
+    button.addEventListener('click', () => onClick(button));
+    return button;
+  }
+
+  function adminLoading(message) {
+    const box = el('div', 'admin-loading');
+    box.append(el('span', 'admin-loading-dot'), el('span', null, message));
+    return box;
+  }
+
+  function adminVoid(title, note, options = {}) {
+    const box = el('div', 'admin-void');
+    box.append(
+      el('p', 'admin-void-kicker', options.kicker || 'EMPTY'),
+      el('h3', 'admin-void-title', title),
+      el('p', 'admin-void-note', note),
+    );
+    if (options.actionLabel) {
+      const action = adminButton(options.actionLabel, {
+        tone: 'primary',
+        size: 'sm',
+        icon: options.actionIcon || '',
+        onClick: options.onAction,
+      });
+      box.append(action);
+    }
+    return box;
+  }
+
+  function formatBytes(bytes) {
+    const value = Math.max(0, Number(bytes) || 0);
+    if (!value) return '0 MB';
+    const gb = value / 1024 ** 3;
+    if (gb >= 1) {
+      return `${gb >= 10 ? Math.round(gb) : gb.toFixed(1)} GB`;
+    }
+    const mb = value / 1024 ** 2;
+    if (mb >= 1) return `${mb >= 10 ? Math.round(mb) : mb.toFixed(1)} MB`;
+    return `${Math.max(1, Math.round(value / 1024))} KB`;
+  }
+
+  function compactDate(timestamp) {
+    const stamp = formatStamp(timestamp);
+    return stamp === '—' ? '—' : stamp.slice(0, 10);
+  }
+
+  function randomPassword(length = 14) {
+    const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+    const lower = 'abcdefghijkmnopqrstuvwxyz';
+    const digits = '23456789';
+    const all = upper + lower + digits;
+    const pick = (max) => {
+      if (window.crypto && window.crypto.getRandomValues) {
+        const buffer = new Uint32Array(1);
+        window.crypto.getRandomValues(buffer);
+        return buffer[0] % max;
+      }
+      return Math.floor(Math.random() * max);
+    };
+    const chars = [
+      upper[pick(upper.length)],
+      lower[pick(lower.length)],
+      digits[pick(digits.length)],
+    ];
+    while (chars.length < length) chars.push(all[pick(all.length)]);
+    for (let i = chars.length - 1; i > 0; i -= 1) {
+      const j = pick(i + 1);
+      [chars[i], chars[j]] = [chars[j], chars[i]];
+    }
+    return chars.join('');
+  }
+
+  async function copyAdminSecret(value, button) {
+    const text = String(value || '');
+    if (!text) return;
+    let copied = false;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      } catch {
+        copied = false;
+      }
+    }
+    if (!copied) copied = legacyCopy(text);
+    if (copied) {
+      toast('已复制到剪贴板');
+      if (button) {
+        button.classList.add('is-copied');
+        window.setTimeout(() => button.classList.remove('is-copied'), 1400);
+      }
+    } else {
+      toast('复制没有成功，请手动选中后复制。');
+    }
+  }
+
+  /* ---- Dialog shell ------------------------------------------ */
+
+  function closeAdminDialog() {
+    if (adminDialog) adminDialog.close();
+  }
+
+  function openAdminDialog(options = {}) {
+    closeAdminDialog();
+    const {
+      kicker = '',
+      title = '',
+      subtitle = '',
+      content = null,
+      wide = false,
+      initialFocus = null,
+    } = options;
+
+    adminDialogSeq += 1;
+    const titleId = `adminDialogTitle${adminDialogSeq}`;
+    const overlay = el('div', 'admin-dialog');
+    const panel = el(
+      'div',
+      `admin-dialog-panel${wide ? ' admin-dialog-panel--wide' : ''}`,
+    );
+    panel.setAttribute('role', 'dialog');
+    panel.setAttribute('aria-modal', 'true');
+    panel.setAttribute('aria-labelledby', titleId);
+
+    const head = el('header', 'admin-dialog-head');
+    if (kicker) head.append(el('p', 'eyebrow', kicker));
+    const heading = el('h2', 'admin-dialog-title', title);
+    heading.id = titleId;
+    head.append(heading);
+    if (subtitle) head.append(el('p', 'admin-dialog-subtitle', subtitle));
+
+    const closeBtn = adminIconButton('关闭', 'close', () => dialog.close());
+    closeBtn.classList.add('admin-dialog-close');
+
+    const body = el('div', 'admin-dialog-body');
+    if (content) body.append(content);
+    panel.append(head, closeBtn, body);
+
+    const previous = document.activeElement;
+    let closed = false;
+
+    const onKey = (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        dialog.close();
+      }
+    };
+
+    const dialog = {
+      overlay,
+      panel,
+      body,
+      close() {
+        if (closed) return;
+        closed = true;
+        document.removeEventListener('keydown', onKey, true);
+        overlay.remove();
+        document.body.classList.remove('admin-dialog-open');
+        if (adminDialog === dialog) adminDialog = null;
+        if (previous && previous.isConnected) {
+          previous.focus({ preventScroll: true });
+        }
+      },
+    };
+
+    overlay.addEventListener('click', (event) => {
+      if (event.target === overlay) dialog.close();
+    });
+    document.addEventListener('keydown', onKey, true);
+    document.body.classList.add('admin-dialog-open');
+    overlay.append(panel);
+    document.body.append(overlay);
+    adminDialog = dialog;
+
+    window.requestAnimationFrame(() => {
+      const target =
+        initialFocus ||
+        panel.querySelector('input, textarea, select, button:not(.admin-dialog-close)') ||
+        panel;
+      if (target && target.focus) target.focus({ preventScroll: true });
+      if (target && target.select && target.tagName === 'INPUT') target.select();
+    });
+
+    return dialog;
+  }
+
+  /* ---- Stats ------------------------------------------------- */
+
+  function buildAdminStatSkeleton() {
+    const wrap = el('div', 'admin-stats admin-stats--skel');
+    for (let i = 0; i < 5; i += 1) {
+      const card = el('div', 'admin-stat admin-stat--skel');
+      card.style.setProperty('--i', String(i));
+      card.append(
+        el('span', 'skel-line skel-line--wide'),
+        el('span', 'skel-line'),
+        el('span', 'skel-line skel-line--short'),
+      );
+      wrap.append(card);
+    }
+    return wrap;
+  }
+
+  function buildAdminStatCard(spec, index) {
+    const card = el('article', `admin-stat${spec.tone ? ` admin-stat--${spec.tone}` : ''}`);
+    card.style.setProperty('--i', String(index));
+    card.append(el('p', 'admin-stat-kicker', spec.kicker));
+    if (spec.split) {
+      const split = el('div', 'admin-stat-split');
+      for (const part of spec.split) {
+        const cell = el('div', 'admin-stat-split-cell');
+        cell.append(
+          el('strong', 'admin-stat-split-value', String(part.value)),
+          el('span', 'admin-stat-split-label', part.label),
+        );
+        split.append(cell);
+      }
+      card.append(split);
+    } else {
+      const line = el('p', 'admin-stat-value-line');
+      line.append(el('strong', 'admin-stat-value', String(spec.value)));
+      if (spec.suffix) line.append(el('span', 'admin-stat-suffix', spec.suffix));
+      card.append(line);
+    }
+    if (spec.sub) card.append(el('p', 'admin-stat-sub', spec.sub));
+    return card;
+  }
+
+  function renderAdminStats(ctx) {
+    if (!ctx.dom.stats) return;
+    if (ctx.statsError) {
+      const alert = el('div', 'admin-stats-alert');
+      alert.append(
+        el('span', 'admin-stats-alert-mark', '!'),
+        el('p', null, adminErrorMessage(ctx.statsError, '统计没有载入。')),
+        adminButton('重试', {
+          size: 'sm',
+          icon: 'refresh',
+          onClick: () => loadAdminStats(ctx),
+        }),
+      );
+      ctx.dom.stats.className = 'admin-stats admin-stats--error';
+      ctx.dom.stats.replaceChildren(alert);
+      return;
+    }
+    if (!ctx.stats) {
+      ctx.dom.stats.replaceChildren(...buildAdminStatSkeleton().childNodes);
+      ctx.dom.stats.className = 'admin-stats';
+      return;
+    }
+
+    const stats = ctx.stats;
+    const admins = ctx.users.filter(
+      (user) => user.role === 'admin' && user.status !== 'deleted',
+    ).length;
+    const usersReady = ctx.usersState === 'ready';
+    const failed = Number(stats.failed) || 0;
+    const queued = Number(stats.queued) || 0;
+    const running = Number(stats.running) || 0;
+    const cards = [
+      {
+        kicker: 'ACCOUNTS',
+        value: Number(stats.users) || 0,
+        suffix: '位成员',
+        sub: usersReady ? `${admins} 位管理员` : '账号总数',
+      },
+      {
+        kicker: 'TODAY · IMAGES',
+        value: Number(stats.today_images) || 0,
+        suffix: '张',
+        sub: '今日全部成员累计',
+      },
+      {
+        kicker: 'STORAGE',
+        value: formatBytes(stats.storage_bytes),
+        suffix: '',
+        sub: '创作与画廊文件占用',
+      },
+      {
+        kicker: 'FAILED JOBS',
+        value: failed,
+        suffix: '次',
+        tone: failed > 0 ? 'danger' : '',
+        sub: failed > 0 ? '需要关注失败记录' : '没有失败任务',
+      },
+      {
+        kicker: 'PIPELINE',
+        split: [
+          { value: queued, label: '排队中' },
+          { value: running, label: '运行中' },
+        ],
+        tone: queued + running > 0 ? 'active' : '',
+        sub: queued + running > 0 ? '生成队列正在工作' : '队列空闲',
+      },
+    ];
+
+    ctx.dom.stats.className = 'admin-stats';
+    ctx.dom.stats.replaceChildren(
+      ...cards.map((card, index) => buildAdminStatCard(card, index)),
+    );
+  }
+
+  async function loadAdminStats(ctx) {
+    ctx.statsError = null;
+    try {
+      const data = await api('/api/admin/stats');
+      if (!ctx.alive) return;
+      ctx.stats = data || {};
+    } catch (error) {
+      if (!ctx.alive) return;
+      ctx.statsError = error;
+    }
+    renderAdminStats(ctx);
+  }
+
+  /* ---- Users ------------------------------------------------- */
+
+  function adminCell(label, className) {
+    const td = el('td', className || '');
+    if (label) td.dataset.label = label;
+    return td;
+  }
+
+  function buildAdminUserRow(ctx, user) {
+    const row = el('tr', 'admin-user-row');
+    const self = Boolean(state.user && state.user.id === user.id);
+
+    const userCell = adminCell('');
+    userCell.classList.add('admin-user-td');
+    const avatar = el('span', 'admin-avatar', initials(user.username));
+    avatar.setAttribute('aria-hidden', 'true');
+    const identity = el('div', 'admin-user-identity');
+    const nameLine = el('div', 'admin-user-name-line');
+    nameLine.append(el('strong', 'admin-user-name', user.username));
+    if (self) nameLine.append(el('span', 'admin-self-tag', '本人'));
+    const meta = el('p', 'admin-user-meta');
+    meta.append(document.createTextNode(`加入于 ${compactDate(user.created_at)}`));
+    if (user.must_change_password) {
+      meta.append(el('span', 'admin-user-flag', '待改密'));
+    }
+    identity.append(nameLine, meta);
+    userCell.append(avatar, identity);
+
+    const roleCell = adminCell('角色');
+    roleCell.append(
+      adminBadge(user.role === 'admin' ? '管理员' : '成员', user.role === 'admin' ? 'accent' : 'muted'),
+    );
+
+    const statusCell = adminCell('状态');
+    statusCell.append(
+      adminBadge(user.status === 'active' ? '正常' : '已停用', user.status === 'active' ? 'ok' : 'danger'),
+    );
+
+    const usageCell = adminCell('今日用量');
+    const used = Math.max(0, Number(user.used_today) || 0);
+    const limit = Math.max(0, Number(user.daily_image_limit) || 0);
+    const pct = limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 0;
+    const tone = limit > 0 && used >= limit ? ' is-full' : pct >= 80 ? ' is-high' : '';
+    const usage = el('div', `admin-usage${tone}`);
+    const usageLine = el('div', 'admin-usage-line');
+    usageLine.append(
+      el('strong', 'admin-usage-value', String(used)),
+      el('span', 'admin-usage-unit', '张已用'),
+    );
+    usage.append(usageLine);
+    const meter = el('div', 'admin-meter');
+    meter.setAttribute('role', 'progressbar');
+    meter.setAttribute('aria-label', `${user.username} 今日已用 ${used} 张`);
+    meter.setAttribute('aria-valuemin', '0');
+    meter.setAttribute('aria-valuemax', String(Math.max(limit, used)));
+    meter.setAttribute('aria-valuenow', String(used));
+    const fill = el('span', 'admin-meter-fill');
+    fill.style.setProperty('--pct', `${pct}%`);
+    meter.append(fill);
+    usage.append(meter);
+    usageCell.append(usage);
+
+    const limitCell = adminCell('每日额度');
+    const limitLine = el('p', 'admin-limit-line');
+    limitLine.append(
+      el('strong', 'admin-limit-value', String(limit)),
+      el('span', 'admin-limit-unit', '张 / 天'),
+    );
+    limitCell.append(limitLine);
+    if (limit === 0) limitCell.append(el('span', 'admin-limit-note', '当天不可生成'));
+
+    const loginCell = adminCell('最近登录');
+    loginCell.append(
+      el('span', 'admin-login-time', user.last_login_at ? formatWhen(user.last_login_at) : '从未登录'),
+    );
+    if (user.last_login_at) loginCell.title = formatStamp(user.last_login_at);
+
+    const actionsCell = adminCell('操作', 'admin-actions-td');
+    const actions = el('div', 'admin-actions');
+    actions.append(
+      adminButton('额度', {
+        icon: 'gauge',
+        size: 'sm',
+        title: '调整每日额度',
+        onClick: () => openAdminQuotaDialog(ctx, user),
+      }),
+      adminButton('重置密码', {
+        icon: 'key',
+        size: 'sm',
+        onClick: () => openAdminResetDialog(ctx, user),
+      }),
+    );
+    const statusToggle = adminButton(
+      user.status === 'active' ? '停用' : '启用',
+      {
+        icon: 'power',
+        size: 'sm',
+        tone: user.status === 'active' ? '' : 'accent',
+        title: user.status === 'active' ? '停用这个账号' : '重新启用这个账号',
+        onClick: (button) => toggleAdminUserStatus(ctx, user, button),
+      },
+    );
+    if (self) {
+      statusToggle.disabled = true;
+      statusToggle.title = '不能停用当前登录账号';
+    }
+    const remove = adminButton('删除', {
+      icon: 'trash',
+      size: 'sm',
+      tone: 'danger',
+      onClick: () => openAdminDeleteUserDialog(ctx, user),
+    });
+    if (self) {
+      remove.disabled = true;
+      remove.title = '不能删除当前登录账号';
+    }
+    actions.append(statusToggle, remove);
+    actionsCell.append(actions);
+
+    row.append(userCell, roleCell, statusCell, usageCell, limitCell, loginCell, actionsCell);
+    return row;
+  }
+
+  function renderAdminUsers(ctx) {
+    const host = ctx.dom.usersTable;
+    if (!host) return;
+    if (ctx.usersState === 'loading') {
+      host.replaceChildren(adminLoading('正在载入成员'));
+      return;
+    }
+    if (ctx.usersState === 'error' && !ctx.users.length) {
+      host.replaceChildren(
+        adminVoid(
+          '成员列表没能载入',
+          adminErrorMessage(ctx.usersError, '请稍后再试，或刷新页面。'),
+          {
+            kicker: 'ACCOUNTS OFFLINE',
+            actionLabel: '再试一次',
+            actionIcon: 'refresh',
+            onAction: () => loadAdminUsers(ctx, true),
+          },
+        ),
+      );
+      return;
+    }
+    if (!ctx.users.length) {
+      host.replaceChildren(
+        adminVoid('还没有成员', '创建一个账号，把工作室的钥匙交给下一位成员。', {
+          kicker: 'NO ACCOUNTS',
+          actionLabel: '新建成员',
+          actionIcon: 'plus',
+          onAction: () => openAdminCreateDialog(ctx),
+        }),
+      );
+      return;
+    }
+
+    const table = el('table', 'admin-table');
+    table.append(el('caption', 'sr-only', '成员列表'));
+    const thead = el('thead');
+    const headRow = el('tr');
+    const columns = ['成员', '角色', '状态', '今日用量', '每日额度', '最近登录', '操作'];
+    for (const column of columns) {
+      const th = el('th', column === '操作' ? 'is-right' : '', column);
+      th.scope = 'col';
+      headRow.append(th);
+    }
+    thead.append(headRow);
+    const tbody = el('tbody');
+    for (const user of ctx.users) tbody.append(buildAdminUserRow(ctx, user));
+    table.append(thead, tbody);
+    host.replaceChildren(table);
+  }
+
+  async function loadAdminUsers(ctx, showLoading = false) {
+    if (showLoading || !ctx.users.length) {
+      ctx.usersState = 'loading';
+      renderAdminUsers(ctx);
+    }
+    ctx.usersError = null;
+    try {
+      const data = await api('/api/admin/users');
+      if (!ctx.alive) return;
+      ctx.users = data && Array.isArray(data.users) ? data.users : [];
+      ctx.usersState = 'ready';
+    } catch (error) {
+      if (!ctx.alive) return;
+      ctx.usersError = error;
+      ctx.usersState = ctx.users.length ? 'ready' : 'error';
+      if (ctx.users.length) toast(adminErrorMessage(error, '成员列表没有刷新。'));
+    }
+    renderAdminUsers(ctx);
+    renderAdminStats(ctx);
+  }
+
+  async function toggleAdminUserStatus(ctx, user, button) {
+    if (button && button.disabled) return;
+    if (button) button.disabled = true;
+    const next = user.status === 'active' ? 'disabled' : 'active';
+    try {
+      const updated = await api(`/api/admin/users/${encodeURIComponent(user.id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: next }),
+      });
+      Object.assign(user, updated);
+      renderAdminUsers(ctx);
+      toast(next === 'disabled' ? `已停用 ${user.username}` : `已启用 ${user.username}`);
+    } catch (error) {
+      if (button) button.disabled = false;
+      toast(adminErrorMessage(error, '账号状态没有更新，请稍后再试。'));
+    }
+  }
+
+  function showAdminCredentialResult(dialog, config) {
+    const box = el('div', 'admin-result');
+    const mark = el('span', 'admin-result-mark');
+    mark.innerHTML = ADMIN_ICONS.check;
+    mark.setAttribute('aria-hidden', 'true');
+    box.append(
+      mark,
+      el('p', 'eyebrow', config.kicker || 'READY'),
+      el('h3', 'admin-result-title', config.title),
+      el('p', 'admin-result-note', config.note),
+    );
+
+    const credentials = el('div', 'admin-credentials');
+    for (const entry of config.credentials) {
+      const row = el('div', 'admin-credential');
+      row.append(el('span', 'admin-credential-label', entry.label));
+      const value = el('code', 'admin-credential-value', entry.value);
+      row.append(value);
+      row.append(
+        adminIconButton('复制', 'copy', (button) =>
+          copyAdminSecret(entry.value, button),
+        ),
+      );
+      credentials.append(row);
+    }
+    box.append(credentials);
+    if (config.warning) {
+      box.append(el('p', 'admin-result-warning', config.warning));
+    }
+
+    const actions = el('div', 'admin-dialog-actions');
+    if (config.againLabel) {
+      actions.append(
+        adminButton(config.againLabel, {
+          onClick: () => {
+            dialog.close();
+            config.again();
+          },
+        }),
+      );
+    }
+    actions.append(
+      adminButton(config.doneLabel || '完成', {
+        tone: 'primary',
+        onClick: () => dialog.close(),
+      }),
+    );
+    box.append(actions);
+    dialog.body.replaceChildren(box);
+  }
+
+  function adminFormError() {
+    const error = el('div', 'form-error admin-form-error');
+    error.hidden = true;
+    error.setAttribute('role', 'alert');
+    return error;
+  }
+
+  function showAdminFormError(errorBox, message, input) {
+    errorBox.textContent = message;
+    errorBox.hidden = false;
+    if (input) {
+      setInvalid([input], true);
+      input.focus();
+    }
+    announce(message);
+  }
+
+  function adminSecretRow(input, onRegenerate) {
+    const row = el('div', 'admin-secret-row');
+    const regen = adminButton('随机生成', {
+      icon: 'refresh',
+      onClick: () => {
+        input.value = randomPassword();
+        if (onRegenerate) onRegenerate(input.value);
+        input.focus();
+        input.select();
+      },
+    });
+    const copy = adminIconButton('复制密码', 'copy', (button) =>
+      copyAdminSecret(input.value, button),
+    );
+    row.append(input, regen, copy);
+    return row;
+  }
+
+  function adminField(labelText, input, hintText) {
+    const field = el('div', 'field');
+    const label = el('label');
+    label.htmlFor = input.id;
+    label.append(labelText);
+    if (hintText) label.append(el('span', 'label-hint', hintText));
+    field.append(label, input);
+    return field;
+  }
+
+  function adminActions(cancelLabel, submitLabel, onSubmit, submitTone = 'primary') {
+    const wrap = el('div', 'admin-dialog-actions');
+    const cancel = adminButton(cancelLabel || '取消', {
+      onClick: () => closeAdminDialog(),
+    });
+    const submit = el(
+      'button',
+      `admin-btn${submitTone ? ` admin-btn--${submitTone}` : ''} admin-dialog-submit`,
+    );
+    submit.type = 'submit';
+    submit.append(el('span', 'admin-btn-label btn-label', submitLabel));
+    wrap.append(cancel, submit);
+    return { wrap, submit, cancel };
+  }
+
+  /* ---- Create user ------------------------------------------- */
+
+  function openAdminCreateDialog(ctx) {
+    const form = el('form', 'admin-form');
+    form.noValidate = true;
+
+    const usernameInput = el('input', 'input');
+    usernameInput.id = 'adminNewUsername';
+    usernameInput.type = 'text';
+    usernameInput.maxLength = 32;
+    usernameInput.autocomplete = 'off';
+    usernameInput.spellcheck = false;
+    usernameInput.required = true;
+    usernameInput.placeholder = '例如 lin';
+
+    const passwordInput = el('input', 'input admin-secret-input');
+    passwordInput.id = 'adminNewPassword';
+    passwordInput.type = 'text';
+    passwordInput.maxLength = 128;
+    passwordInput.autocomplete = 'new-password';
+    passwordInput.spellcheck = false;
+    passwordInput.value = randomPassword();
+
+    const limitInput = el('input', 'input admin-limit-input');
+    limitInput.id = 'adminNewLimit';
+    limitInput.type = 'number';
+    limitInput.min = '0';
+    limitInput.step = '1';
+    limitInput.inputMode = 'numeric';
+    limitInput.value = '50';
+
+    const chips = el('div', 'admin-chips');
+    for (const preset of [0, 20, 50, 100]) {
+      const chip = el('button', 'admin-chip', String(preset));
+      chip.type = 'button';
+      chip.addEventListener('click', () => {
+        limitInput.value = String(preset);
+        limitInput.focus();
+      });
+      chips.append(chip);
+    }
+
+    const passwordField = el('div', 'field');
+    const passwordLabel = el('label');
+    passwordLabel.htmlFor = passwordInput.id;
+    passwordLabel.append('初始密码', el('span', 'label-hint', '至少 8 位 · 仅显示一次'));
+    passwordField.append(passwordLabel, adminSecretRow(passwordInput));
+
+    const limitField = adminField('每日额度', limitInput, '0 表示当天不能生成');
+    limitField.append(chips);
+
+    const errorBox = adminFormError();
+    const { wrap, submit, cancel } = adminActions('取消', '创建成员', null);
+
+    form.append(
+      adminField('用户名', usernameInput, '3–32 个字符'),
+      passwordField,
+      limitField,
+      errorBox,
+      wrap,
+    );
+
+    const dialog = openAdminDialog({
+      kicker: 'NEW MEMBER',
+      title: '新建成员',
+      subtitle: '初始密码只显示一次，创建后请转交成员。',
+      content: form,
+      initialFocus: usernameInput,
+    });
+    cancel.addEventListener('click', () => dialog.close());
+
+    for (const input of [usernameInput, passwordInput, limitInput]) {
+      input.addEventListener('input', () => {
+        input.removeAttribute('aria-invalid');
+        errorBox.hidden = true;
+      });
+    }
+
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (submit.disabled) return;
+      const username = usernameInput.value.trim();
+      const password = passwordInput.value;
+      const limitRaw = limitInput.value.trim();
+      const limit = Number(limitRaw);
+
+      setInvalid([usernameInput, passwordInput, limitInput], false);
+      errorBox.hidden = true;
+
+      if (!username || username.length < 3 || username.length > 32 || /\s/.test(username)) {
+        showAdminFormError(errorBox, '用户名需要 3–32 个字符，且不能包含空格。', usernameInput);
+        return;
+      }
+      if (password.length < 8) {
+        showAdminFormError(errorBox, '初始密码至少需要 8 位。', passwordInput);
+        return;
+      }
+      if (!limitRaw || !Number.isInteger(limit) || limit < 0) {
+        showAdminFormError(errorBox, '每日额度需要是 0 或更大的整数。', limitInput);
+        return;
+      }
+
+      setBusy(submit, true, '创建中');
+      try {
+        const created = await api('/api/admin/users', {
+          method: 'POST',
+          body: JSON.stringify({
+            username,
+            password,
+            role: 'user',
+            daily_image_limit: limit,
+          }),
+        });
+        if (!ctx.alive) return;
+        created.used_today = 0;
+        ctx.users.push(created);
+        ctx.usersState = 'ready';
+        renderAdminUsers(ctx);
+        loadAdminStats(ctx);
+        showAdminCredentialResult(dialog, {
+          kicker: 'ACCOUNT CREATED',
+          title: '成员已创建',
+          note: `把下面的凭据转交给 ${created.username}，对方首次登录后需要更换密码。`,
+          credentials: [
+            { label: '用户名', value: created.username },
+            { label: '初始密码', value: password },
+          ],
+          warning: '初始密码只显示这一次，关闭后无法再查看。',
+          doneLabel: '完成',
+          againLabel: '再建一个',
+          again: () => openAdminCreateDialog(ctx),
+        });
+      } catch (error) {
+        setBusy(submit, false);
+        if (isCsrfFailure(error.detail) || error.status === 401) return;
+        showAdminFormError(
+          errorBox,
+          adminErrorMessage(error, '成员没有创建成功，请稍后再试。'),
+        );
+      }
+    });
+  }
+
+  /* ---- Quota ------------------------------------------------ */
+
+  function openAdminQuotaDialog(ctx, user) {
+    const form = el('form', 'admin-form');
+    form.noValidate = true;
+    const input = el('input', 'input admin-limit-input');
+    input.id = 'adminQuotaLimit';
+    input.type = 'number';
+    input.min = '0';
+    input.step = '1';
+    input.inputMode = 'numeric';
+    input.value = String(Number(user.daily_image_limit) || 0);
+
+    const chips = el('div', 'admin-chips');
+    for (const preset of [0, 20, 50, 100]) {
+      const chip = el('button', 'admin-chip', String(preset));
+      chip.type = 'button';
+      chip.addEventListener('click', () => {
+        input.value = String(preset);
+        input.focus();
+      });
+      chips.append(chip);
+    }
+
+    const used = Math.max(0, Number(user.used_today) || 0);
+    const field = adminField('每日额度', input, '0 表示当天不能生成');
+    field.append(chips);
+    const note = el(
+      'p',
+      'admin-dialog-note',
+      `${user.username} 今天已经生成 ${used} 张。调整后立即生效。`,
+    );
+    const errorBox = adminFormError();
+    const { wrap, submit, cancel } = adminActions('取消', '保存额度', null);
+    form.append(field, note, errorBox, wrap);
+
+    const dialog = openAdminDialog({
+      kicker: 'DAILY QUOTA',
+      title: '调整每日额度',
+      subtitle: `为 ${user.username} 设置每天的生成张数。`,
+      content: form,
+      initialFocus: input,
+    });
+    cancel.addEventListener('click', () => dialog.close());
+    input.addEventListener('input', () => {
+      input.removeAttribute('aria-invalid');
+      errorBox.hidden = true;
+    });
+
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (submit.disabled) return;
+      const raw = input.value.trim();
+      const value = Number(raw);
+      if (!raw || !Number.isInteger(value) || value < 0) {
+        showAdminFormError(errorBox, '每日额度需要是 0 或更大的整数。', input);
+        return;
+      }
+      setBusy(submit, true, '保存中');
+      try {
+        const updated = await api(`/api/admin/users/${encodeURIComponent(user.id)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ daily_image_limit: value }),
+        });
+        Object.assign(user, updated);
+        if (ctx.alive) renderAdminUsers(ctx);
+        dialog.close();
+        toast(`已把 ${user.username} 的每日额度设为 ${value} 张`);
+      } catch (error) {
+        setBusy(submit, false);
+        if (isCsrfFailure(error.detail) || error.status === 401) return;
+        showAdminFormError(
+          errorBox,
+          adminErrorMessage(error, '额度没有更新，请稍后再试。'),
+        );
+      }
+    });
+  }
+
+  /* ---- Reset password --------------------------------------- */
+
+  function openAdminResetDialog(ctx, user) {
+    const form = el('form', 'admin-form');
+    form.noValidate = true;
+    const input = el('input', 'input admin-secret-input');
+    input.id = 'adminResetPassword';
+    input.type = 'text';
+    input.maxLength = 128;
+    input.autocomplete = 'new-password';
+    input.spellcheck = false;
+    input.value = randomPassword();
+
+    const field = el('div', 'field');
+    const label = el('label');
+    label.htmlFor = input.id;
+    label.append('新密码', el('span', 'label-hint', '至少 8 位 · 提交后仅显示一次'));
+    field.append(label, adminSecretRow(input));
+
+    const note = el(
+      'p',
+      'admin-dialog-note admin-dialog-note--warn',
+      `重置后 ${user.username} 当前的登录状态会立即失效，下次登录需要使用新密码并再次修改。`,
+    );
+    const errorBox = adminFormError();
+    const { wrap, submit, cancel } = adminActions('取消', '确认重置', null, 'danger');
+    form.append(field, note, errorBox, wrap);
+
+    const dialog = openAdminDialog({
+      kicker: 'RESET PASSWORD',
+      title: '重置密码',
+      subtitle: `为 ${user.username} 生成一个新的初始密码。`,
+      content: form,
+      initialFocus: input,
+    });
+    cancel.addEventListener('click', () => dialog.close());
+    input.addEventListener('input', () => {
+      input.removeAttribute('aria-invalid');
+      errorBox.hidden = true;
+    });
+
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (submit.disabled) return;
+      const password = input.value;
+      if (password.length < 8) {
+        showAdminFormError(errorBox, '密码至少需要 8 位。', input);
+        return;
+      }
+      setBusy(submit, true, '重置中');
+      try {
+        const updated = await api(`/api/admin/users/${encodeURIComponent(user.id)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ password }),
+        });
+        Object.assign(user, updated);
+        if (ctx.alive) renderAdminUsers(ctx);
+        showAdminCredentialResult(dialog, {
+          kicker: 'PASSWORD RESET',
+          title: '密码已重置',
+          note: `请把新密码转交给 ${user.username}。对方下次登录时会被要求修改密码。`,
+          credentials: [{ label: '新密码', value: password }],
+          warning: '新密码只显示这一次，关闭后无法再查看。',
+          doneLabel: '完成',
+        });
+      } catch (error) {
+        setBusy(submit, false);
+        if (isCsrfFailure(error.detail) || error.status === 401) return;
+        showAdminFormError(
+          errorBox,
+          adminErrorMessage(error, '密码没有重置成功，请稍后再试。'),
+        );
+      }
+    });
+  }
+
+  /* ---- Delete user ------------------------------------------ */
+
+  function openAdminDeleteUserDialog(ctx, user) {
+    const body = el('div', 'admin-confirm');
+    body.append(
+      el('p', 'admin-confirm-lead', `确定要删除成员 ${user.username} 吗？`),
+      el('p', 'admin-confirm-note', '这个操作会立即生效，并且不能撤销。'),
+    );
+    const list = el('ul', 'admin-confirm-list');
+    list.append(
+      el('li', null, '个人创作与生成记录会被清除，对应图片文件也会删除。'),
+      el('li', null, '已经分享到画廊的作品会保留，其他成员仍可看到。'),
+      el('li', null, '账号将不能再次登录，登录状态立即失效。'),
+    );
+    body.append(list);
+
+    const actions = el('div', 'admin-dialog-actions');
+    const cancel = adminButton('取消', { onClick: () => closeAdminDialog() });
+    const confirm = adminButton('删除成员', {
+      tone: 'danger',
+      icon: 'trash',
+      onClick: async (button) => {
+        if (button.disabled) return;
+        button.disabled = true;
+        try {
+          await api(`/api/admin/users/${encodeURIComponent(user.id)}`, {
+            method: 'DELETE',
+          });
+          ctx.users = ctx.users.filter((entry) => entry.id !== user.id);
+          renderAdminUsers(ctx);
+          loadAdminStats(ctx);
+          closeAdminDialog();
+          toast(`已删除成员 ${user.username}`);
+        } catch (error) {
+          button.disabled = false;
+          toast(adminErrorMessage(error, '成员没有删除成功，请稍后再试。'));
+        }
+      },
+    });
+    actions.append(cancel, confirm);
+    body.append(actions);
+
+    const dialog = openAdminDialog({
+      kicker: 'DELETE MEMBER',
+      title: '删除成员',
+      subtitle: '画廊里的分享会保留，其余个人数据将被清除。',
+      content: body,
+      initialFocus: cancel,
+    });
+    cancel.addEventListener('click', () => dialog.close());
+  }
+
+  /* ---- Gallery moderation ----------------------------------- */
+
+  function adminPostStatus(post) {
+    return post.status === 'hidden' ? 'hidden' : 'published';
+  }
+
+  function buildAdminGalleryRow(ctx, post) {
+    const promptText = String(post.prompt || '');
+    const title = promptText.slice(0, 80) || '未填写提示词';
+    const row = el('article', 'admin-gallery-row');
+
+    const thumb = el('button', 'admin-thumb');
+    thumb.type = 'button';
+    thumb.setAttribute('aria-label', `查看大图：${title}`);
+    const img = el('img', 'admin-thumb-img');
+    img.src = post.thumb_url || post.url;
+    img.alt = title;
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    bindMediaFallback(img, post.thumb_url, post.url, row);
+    thumb.append(img);
+    thumb.addEventListener('click', () => openAdminPostPreview(post));
+
+    const main = el('div', 'admin-gallery-main');
+    main.append(el('p', 'admin-gallery-prompt', promptText || '未填写提示词'));
+    const meta = el('div', 'admin-gallery-meta');
+    const author = el('span', 'admin-gallery-author');
+    author.append(
+      el('span', 'author-badge', initials(post.username || '')),
+      el('span', 'author-name', post.username || '成员'),
+    );
+    meta.append(
+      author,
+      el('span', 'admin-gallery-time', formatStamp(post.created_at)),
+      el('span', 'admin-gallery-id', `#${String(post.id).slice(0, 6)}`),
+    );
+    main.append(meta);
+
+    const status = adminPostStatus(post);
+    const side = el('div', 'admin-gallery-side');
+    side.append(
+      adminBadge(status === 'published' ? '已发布' : '已隐藏', status === 'published' ? 'ok' : 'muted'),
+    );
+    const actions = el('div', 'admin-gallery-actions');
+    if (status === 'published') {
+      actions.append(
+        adminButton('隐藏', {
+          icon: 'eyeOff',
+          size: 'sm',
+          onClick: (button) => setAdminPostStatus(ctx, post, 'hidden', button),
+        }),
+      );
+    } else {
+      actions.append(
+        adminButton('恢复', {
+          icon: 'eye',
+          size: 'sm',
+          tone: 'accent',
+          onClick: (button) => setAdminPostStatus(ctx, post, 'published', button),
+        }),
+      );
+    }
+    actions.append(
+      adminButton('永久删除', {
+        icon: 'trash',
+        size: 'sm',
+        tone: 'danger',
+        onClick: () => openAdminDeletePostDialog(ctx, post),
+      }),
+    );
+    side.append(actions);
+
+    row.append(thumb, main, side);
+    return row;
+  }
+
+  function filteredAdminPosts(ctx) {
+    if (ctx.filter === 'all') return ctx.posts;
+    return ctx.posts.filter((post) => adminPostStatus(post) === ctx.filter);
+  }
+
+  function updateAdminFilters(ctx) {
+    if (!ctx.dom.filterButtons) return;
+    const published = ctx.posts.filter((post) => adminPostStatus(post) === 'published').length;
+    const hidden = ctx.posts.length - published;
+    const counts = { all: ctx.posts.length, published, hidden };
+    for (const [key, entry] of ctx.dom.filterButtons) {
+      entry.count.textContent = String(counts[key] || 0);
+      entry.button.classList.toggle('is-active', ctx.filter === key);
+      entry.button.setAttribute('aria-pressed', String(ctx.filter === key));
+    }
+    if (ctx.dom.postTally) {
+      ctx.dom.postTally.textContent = ctx.posts.length
+        ? `${ctx.posts.length} 条分享 · ${published} 已发布 · ${hidden} 已隐藏`
+        : '还没有分享';
+    }
+  }
+
+  function renderAdminPosts(ctx) {
+    const host = ctx.dom.postsList;
+    if (!host) return;
+    updateAdminFilters(ctx);
+    if (ctx.postsState === 'loading') {
+      host.replaceChildren(adminLoading('正在载入画廊分享'));
+      return;
+    }
+    if (ctx.postsState === 'error' && !ctx.posts.length) {
+      host.replaceChildren(
+        adminVoid(
+          '画廊分享没能载入',
+          adminErrorMessage(ctx.postsError, '请稍后再试，或刷新页面。'),
+          {
+            kicker: 'REVIEW OFFLINE',
+            actionLabel: '再试一次',
+            actionIcon: 'refresh',
+            onAction: () => loadAdminPosts(ctx, true),
+          },
+        ),
+      );
+      return;
+    }
+    if (!ctx.posts.length) {
+      host.replaceChildren(
+        adminVoid('画廊还没有分享', '成员把作品分享出来后，审核会出现在这里。', {
+          kicker: 'NOTHING TO REVIEW',
+        }),
+      );
+      return;
+    }
+    const items = filteredAdminPosts(ctx);
+    if (!items.length) {
+      host.replaceChildren(
+        adminVoid('这个筛选下没有作品', '换一个筛选条件，或等待新的分享。', {
+          kicker: 'FILTER EMPTY',
+        }),
+      );
+      return;
+    }
+    host.replaceChildren(
+      ...items.map((post) => buildAdminGalleryRow(ctx, post)),
+    );
+  }
+
+  async function loadAdminPosts(ctx, showLoading = false) {
+    if (showLoading || !ctx.posts.length) {
+      ctx.postsState = 'loading';
+      renderAdminPosts(ctx);
+    }
+    ctx.postsError = null;
+    try {
+      const data = await api('/api/admin/gallery?limit=100');
+      if (!ctx.alive) return;
+      ctx.posts = data && Array.isArray(data.items) ? data.items : [];
+      ctx.postsState = 'ready';
+    } catch (error) {
+      if (!ctx.alive) return;
+      ctx.postsError = error;
+      ctx.postsState = ctx.posts.length ? 'ready' : 'error';
+      if (ctx.posts.length) toast(adminErrorMessage(error, '画廊分享没有刷新。'));
+    }
+    renderAdminPosts(ctx);
+  }
+
+  async function setAdminPostStatus(ctx, post, status, button) {
+    if (button) button.disabled = true;
+    try {
+      const updated = await api(`/api/admin/gallery/${encodeURIComponent(post.id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status }),
+      });
+      Object.assign(post, updated || { status });
+      if (ctx.alive) renderAdminPosts(ctx);
+      toast(status === 'hidden' ? '已隐藏这条分享' : '已恢复这条分享');
+    } catch (error) {
+      if (button) button.disabled = false;
+      toast(adminErrorMessage(error, '画廊状态没有更新，请稍后再试。'));
+    }
+  }
+
+  function openAdminPostPreview(post) {
+    const promptText = String(post.prompt || '');
+    openLightboxView({
+      items: [{ url: post.url, alt: promptText.slice(0, 60) || '画廊作品' }],
+      index: 0,
+      caption: () =>
+        `${post.username || '成员'} · ${promptText.slice(0, 80) || '未填写提示词'}`,
+      download: () => ({
+        url: post.url,
+        filename: `laoyuan-gallery-${String(post.id).slice(0, 8)}.png`,
+      }),
+    });
+  }
+
+  function openAdminDeletePostDialog(ctx, post) {
+    const body = el('div', 'admin-confirm');
+    body.append(
+      el('p', 'admin-confirm-lead', '确定要永久删除这条分享吗？'),
+      el(
+        'p',
+        'admin-confirm-note',
+        `作者：${post.username || '成员'} · ${compactDate(post.created_at)}`,
+      ),
+    );
+    const prompt = el('p', 'admin-confirm-quote', String(post.prompt || '未填写提示词'));
+    body.append(prompt);
+    const list = el('ul', 'admin-confirm-list');
+    list.append(
+      el('li', null, '图片文件会从画廊中永久移除，无法恢复。'),
+      el('li', null, '作者本人的「我的创作」不受影响。'),
+    );
+    body.append(list);
+
+    const actions = el('div', 'admin-dialog-actions');
+    const cancel = adminButton('取消', { onClick: () => closeAdminDialog() });
+    const confirm = adminButton('永久删除', {
+      tone: 'danger',
+      icon: 'trash',
+      onClick: async (button) => {
+        if (button.disabled) return;
+        button.disabled = true;
+        try {
+          await api(`/api/gallery/${encodeURIComponent(post.id)}`, {
+            method: 'DELETE',
+          });
+          ctx.posts = ctx.posts.filter((entry) => entry.id !== post.id);
+          if (ctx.alive) {
+            renderAdminPosts(ctx);
+            loadAdminStats(ctx);
+          }
+          closeAdminDialog();
+          toast('这条分享已永久删除');
+        } catch (error) {
+          button.disabled = false;
+          toast(adminErrorMessage(error, '分享没有删除成功，请稍后再试。'));
+        }
+      },
+    });
+    actions.append(cancel, confirm);
+    body.append(actions);
+
+    const dialog = openAdminDialog({
+      kicker: 'HARD DELETE',
+      title: '永久删除分享',
+      subtitle: '这会移除画廊里的图片文件，请确认后再操作。',
+      content: body,
+      initialFocus: cancel,
+    });
+    cancel.addEventListener('click', () => dialog.close());
+  }
+
+  /* ---- Panels + view ---------------------------------------- */
+
+  function buildAdminUsersPanel(ctx) {
+    const panel = el('section', 'admin-panel admin-panel--accounts');
+    const head = el('div', 'admin-panel-head');
+    const titles = el('div', 'admin-panel-titles');
+    titles.append(
+      el('p', 'admin-panel-kicker', 'ACCOUNTS · 账号'),
+      el('h2', 'admin-panel-title', '成员与额度'),
+      el('p', 'admin-panel-note', '管理登录状态、每日额度和初始密码。'),
+    );
+    const actions = el('div', 'admin-panel-actions');
+    actions.append(
+      adminButton('刷新', {
+        icon: 'refresh',
+        size: 'sm',
+        onClick: () => {
+          loadAdminUsers(ctx, true);
+          loadAdminStats(ctx);
+        },
+      }),
+      adminButton('新建成员', {
+        tone: 'primary',
+        icon: 'plus',
+        size: 'sm',
+        onClick: () => openAdminCreateDialog(ctx),
+      }),
+    );
+    head.append(titles, actions);
+
+    const tableHost = el('div', 'admin-table-host');
+    ctx.dom.usersTable = tableHost;
+    panel.append(head, tableHost);
+    return panel;
+  }
+
+  function buildAdminReviewPanel(ctx) {
+    const panel = el('section', 'admin-panel admin-panel--review');
+    const head = el('div', 'admin-panel-head');
+    const titles = el('div', 'admin-panel-titles');
+    titles.append(
+      el('p', 'admin-panel-kicker', 'REVIEW · 审核'),
+      el('h2', 'admin-panel-title', '画廊审核'),
+      el('p', 'admin-panel-note', '隐藏不合适的内容，或恢复已经处理过的分享。'),
+    );
+    const actions = el('div', 'admin-panel-actions');
+    actions.append(
+      adminButton('刷新', {
+        icon: 'refresh',
+        size: 'sm',
+        onClick: () => loadAdminPosts(ctx, true),
+      }),
+    );
+    head.append(titles, actions);
+
+    const bar = el('div', 'admin-review-bar');
+    const tally = el('p', 'admin-review-tally', '正在载入分享');
+    tally.setAttribute('aria-live', 'polite');
+    ctx.dom.postTally = tally;
+    const filters = el('div', 'admin-filters');
+    filters.setAttribute('role', 'group');
+    filters.setAttribute('aria-label', '画廊状态筛选');
+    ctx.dom.filterButtons = new Map();
+    for (const [key, label] of ADMIN_FILTERS) {
+      const button = el('button', 'admin-filter');
+      button.type = 'button';
+      button.setAttribute('aria-pressed', String(key === ctx.filter));
+      if (key === ctx.filter) button.classList.add('is-active');
+      button.append(label);
+      const count = el('span', 'admin-filter-count', '0');
+      button.append(count);
+      button.addEventListener('click', () => {
+        ctx.filter = key;
+        renderAdminPosts(ctx);
+      });
+      ctx.dom.filterButtons.set(key, { button, count });
+      filters.append(button);
+    }
+    bar.append(tally, filters);
+
+    const listHost = el('div', 'admin-gallery-list');
+    ctx.dom.postsList = listHost;
+    panel.append(head, bar, listHost);
+    return panel;
+  }
+
+  function renderAdminView(body) {
+    if (adminCtx) adminCtx.alive = false;
+    const ctx = {
+      alive: true,
+      dom: {},
+      stats: null,
+      statsError: null,
+      users: [],
+      usersState: 'loading',
+      usersError: null,
+      posts: [],
+      postsState: 'loading',
+      postsError: null,
+      filter: 'all',
+    };
+    adminCtx = ctx;
+
+    const wrap = el('div', 'admin');
+    const stats = el('div', 'admin-stats');
+    stats.classList.add('admin-stats--loading');
+    stats.setAttribute('aria-live', 'polite');
+    stats.append(...buildAdminStatSkeleton().childNodes);
+    ctx.dom.stats = stats;
+
+    wrap.append(stats, buildAdminUsersPanel(ctx), buildAdminReviewPanel(ctx));
+    body.append(wrap);
+
+    loadAdminStats(ctx);
+    loadAdminUsers(ctx);
+    loadAdminPosts(ctx);
+  }
+
+  customViews.set('/admin', renderAdminView);
   customViews.set('/gallery', renderGalleryView);
   customViews.set('/creations', renderCreationsView);
 
