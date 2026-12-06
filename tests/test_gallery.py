@@ -1,5 +1,50 @@
+import io
+import json
+import time
+
+import pytest
+from PIL import Image
+
+from app import db, storage
+
+
 def _csrf(client):
     return {"X-CSRF-Token": client.cookies.get("ly_csrf")}
+
+
+@pytest.fixture
+def succeeded_generation_with_two_images(db_path, data_dir):
+    db.init_db(db_path)
+    generation_id = "gen-two"
+    for index, color in enumerate([(200, 160, 90), (90, 160, 200)]):
+        buffer = io.BytesIO()
+        Image.new("RGB", (64, 64), color).save(buffer, format="PNG")
+        storage.save_generation_image(
+            data_dir, "u-carol", generation_id, index, buffer.getvalue(), max_upload_mb=10
+        )
+    files = [f"images/u-carol/{generation_id}/{i}.png" for i in range(2)]
+    now = int(time.time())
+    db.execute(
+        db_path,
+        "INSERT INTO generations (id, user_id, prompt, model, size, resolution, "
+        "quality, n, status, result_files, created_at, finished_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            generation_id,
+            "u-carol",
+            "a red fox",
+            "workbuddy-ai/hy-image-3.5",
+            "1024x1024",
+            "1K",
+            "high",
+            2,
+            "succeeded",
+            json.dumps(files),
+            now,
+            now,
+        ),
+    )
+    return generation_id
 
 
 def test_publish_creation_copies_independent_file(
@@ -155,3 +200,30 @@ def test_publish_generation_and_cursor_pagination(
 def test_publish_requires_source(user_client):
     response = user_client.post("/api/gallery", json={}, headers=_csrf(user_client))
     assert response.status_code == 400
+
+
+def test_publish_generation_index_selects_second_image(
+    user_client, succeeded_generation_with_two_images, data_dir
+):
+    generation_id = succeeded_generation_with_two_images
+    response = user_client.post(
+        "/api/gallery",
+        json={"generation_id": generation_id, "index": 1},
+        headers=_csrf(user_client),
+    )
+    assert response.status_code == 200, response.text
+    post = response.json()
+    copied = data_dir / "gallery" / f"{post['id']}.png"
+    second = data_dir / "images" / "u-carol" / generation_id / "1.png"
+    assert copied.read_bytes() == second.read_bytes()
+
+
+def test_publish_generation_index_out_of_range_is_not_ready(
+    user_client, succeeded_generation_with_two_images
+):
+    response = user_client.post(
+        "/api/gallery",
+        json={"generation_id": succeeded_generation_with_two_images, "index": 5},
+        headers=_csrf(user_client),
+    )
+    assert response.status_code == 409

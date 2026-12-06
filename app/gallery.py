@@ -8,7 +8,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app import auth, db, storage
 
@@ -161,7 +161,7 @@ def _generation_file(data_dir, user_id, generation_id, item, index=0):
     return None
 
 
-def _generation_source(db_path, data_dir, user_id, generation_id):
+def _generation_source(db_path, data_dir, user_id, generation_id, index=0):
     rows = db.query(
         db_path,
         "SELECT user_id, prompt, model, n, size, resolution, quality, status, "
@@ -186,7 +186,9 @@ def _generation_source(db_path, data_dir, user_id, generation_id):
     files = _parse_result_files(result_text)
     if not files:
         raise GallerySourceNotReady("generation has no images")
-    source = _generation_file(data_dir, user_id, generation_id, files[0])
+    if index < 0 or index >= len(files):
+        raise GallerySourceNotReady("generation image index out of range")
+    source = _generation_file(data_dir, user_id, generation_id, files[index], index)
     if source is None or not source.is_file():
         raise GallerySourceNotReady("generation image is missing")
     params = {
@@ -206,7 +208,9 @@ def _generation_source(db_path, data_dir, user_id, generation_id):
 # Store operations
 # ---------------------------------------------------------------------------
 
-def publish(db_path, data_dir, user_id, generation_id=None, creation_id=None) -> dict:
+def publish(
+    db_path, data_dir, user_id, generation_id=None, creation_id=None, index=0
+) -> dict:
     """Copy the source image into the gallery and create a published post."""
     data_dir = Path(data_dir)
     if bool(generation_id) == bool(creation_id):
@@ -218,7 +222,7 @@ def publish(db_path, data_dir, user_id, generation_id=None, creation_id=None) ->
         )
     else:
         source, prompt, model, params = _generation_source(
-            db_path, data_dir, user_id, generation_id
+            db_path, data_dir, user_id, generation_id, index
         )
 
     post_id = secrets.token_hex(16)
@@ -394,6 +398,7 @@ def hide_post(db_path, actor, post_id) -> dict:
 class PublishBody(BaseModel):
     generation_id: str | None = None
     creation_id: str | None = None
+    index: int = Field(default=0, ge=0, le=99)
 
 
 def _data_dir(request: Request) -> Path:
@@ -415,6 +420,7 @@ def publish_route(
             user["id"],
             generation_id=body.generation_id,
             creation_id=body.creation_id,
+            index=body.index,
         )
     except GalleryNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc))
