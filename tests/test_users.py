@@ -348,6 +348,39 @@ def test_admin_stats_returns_summary(admin_client):
     assert "today_images" in body
 
 
+def test_list_users_includes_today_usage(admin_client, db_path):
+    from app import db
+
+    _insert_user(db_path, "useduser", "u-used")
+    db.execute(
+        db_path,
+        "INSERT INTO usage (user_id, day, images) VALUES (?, ?, ?)",
+        ("u-used", db.usage_day(), 12),
+    )
+
+    r = admin_client.get("/api/admin/users")
+    assert r.status_code == 200
+    by_name = {user["username"]: user for user in r.json()["users"]}
+    assert by_name["useduser"]["used_today"] == 12
+    assert by_name["root"]["used_today"] == 0
+
+
+def test_stats_includes_failed_count(admin_client, db_path):
+    from app import db
+
+    now = int(time.time())
+    db.execute(
+        db_path,
+        "INSERT INTO generations (id, user_id, prompt, model, n, status, "
+        "result_files, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        ("g-fail", "u-root", "p", "m", 1, "failed", None, now),
+    )
+
+    r = admin_client.get("/api/admin/stats")
+    assert r.status_code == 200
+    assert r.json()["failed"] == 1
+
+
 def test_gallery_placeholders(admin_client):
     r = admin_client.get("/api/admin/gallery")
     assert r.status_code == 200

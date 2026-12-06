@@ -113,13 +113,27 @@ def get_user(db_path, user_id: str) -> dict | None:
     return _user_fields(rows[0]) if rows else None
 
 
-def list_users(db_path) -> list[dict]:
+def list_users(db_path, today: str | None = None) -> list[dict]:
+    day = db.usage_day() if today is None else today
     rows = db.query(
         db_path,
         f"SELECT {_USER_COLUMNS} FROM users "
         "WHERE status <> 'deleted' ORDER BY created_at, username",
     )
-    return [_user_fields(row) for row in rows]
+    used = {
+        user_id: int(images)
+        for user_id, images in db.query(
+            db_path,
+            "SELECT user_id, images FROM usage WHERE day = ?",
+            (day,),
+        )
+    }
+    result = []
+    for row in rows:
+        fields = _user_fields(row)
+        fields["used_today"] = used.get(fields["id"], 0)
+        result.append(fields)
+    return result
 
 
 def create_user(

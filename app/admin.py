@@ -161,12 +161,20 @@ def stats(request: Request, admin: dict = Depends(auth.require_admin)):
         if status in counts:
             counts[status] = int(count)
 
+    failed = int(
+        db.query(
+            db_path,
+            "SELECT COUNT(*) FROM generations WHERE status = 'failed'",
+        )[0][0]
+    )
+
     return {
         "users": user_count,
         "today_images": today_images,
         "storage_bytes": storage_bytes,
         "queued": counts["queued"],
         "running": counts["running"],
+        "failed": failed,
     }
 
 
