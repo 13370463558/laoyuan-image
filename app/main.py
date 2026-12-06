@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app import admin, auth, config, creations, db, gallery, generation, users
@@ -166,6 +166,33 @@ def create_app(db_path=None, mcp_factory=None):
     async def healthz():
         mcp_status = await _probe_mcp(application)
         return {"status": "ok", "mcp": mcp_status}
+
+    # The SPA shell lives at the root and references /app.js and /style.css
+    # directly, so serve those at the top level. The /static mount below stays
+    # under its own prefix and never shadows /api routes.
+    @application.get("/", include_in_schema=False)
+    async def index_page():
+        return FileResponse(
+            STATIC_DIR / "index.html",
+            media_type="text/html",
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    @application.get("/app.js", include_in_schema=False)
+    async def app_script():
+        return FileResponse(
+            STATIC_DIR / "app.js",
+            media_type="text/javascript",
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    @application.get("/style.css", include_in_schema=False)
+    async def app_style():
+        return FileResponse(
+            STATIC_DIR / "style.css",
+            media_type="text/css",
+            headers={"Cache-Control": "no-cache"},
+        )
 
     application.include_router(auth.router)
     application.include_router(admin.router)

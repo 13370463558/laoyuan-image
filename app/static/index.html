@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0b0c0c">
+<meta name="description" content="Laoyuan Image 生图网关 — 安静的线上图像工作室。">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b0c0c'/%3E%3Ccircle cx='16' cy='16' r='8.5' fill='none' stroke='%23c6ab7c'/%3E%3Ccircle cx='16' cy='16' r='2.4' fill='%23c6ab7c'/%3E%3C/svg%3E">
+<title>Laoyuan Image · 生图网关</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<div class="grain" aria-hidden="true"></div>
+<div class="sr-only" id="announcer" role="status" aria-live="polite"></div>
+
+<!-- Boot veil ------------------------------------------------- -->
+<div class="boot" id="bootScreen">
+  <div class="boot-inner">
+    <span class="mark mark--boot" aria-hidden="true"></span>
+    <p class="boot-title">Laoyuan Image</p>
+    <p class="boot-sub">正在连接工作室</p>
+    <span class="boot-line" aria-hidden="true"><span></span></span>
+  </div>
+</div>
+
+<!-- Login ----------------------------------------------------- -->
+<section class="view view-login" id="viewLogin" hidden>
+  <div class="login-shell">
+
+    <aside class="login-hero">
+      <div class="login-rail" aria-hidden="true">
+        <span>LAOYUAN IMAGE</span>
+        <span class="rail-line"></span>
+        <span>生图网关 · 2026</span>
+      </div>
+
+      <header class="login-brand">
+        <span class="mark" aria-hidden="true"></span>
+        <div class="login-brand-text">
+          <span class="login-wordmark">Laoyuan Image</span>
+          <span class="login-brand-sub">生图网关</span>
+        </div>
+      </header>
+
+      <div class="hero-copy">
+        <p class="eyebrow">LAOYUAN IMAGE · PRIVATE STUDIO</p>
+        <h1 class="hero-title">让想象<br><span class="ink">显影成画</span><span class="ink-dot">。</span></h1>
+        <p class="hero-desc">一间安静的线上工作室。写下你想要的画面，交给模型去完成，然后从一张张作品里挑出真正对的那一幅。</p>
+      </div>
+
+      <figure class="aperture" aria-hidden="true">
+        <span class="ap-glow"></span>
+        <span class="ap-ring ap-ring--outer"></span>
+        <span class="ap-ring ap-ring--mid"></span>
+        <span class="ap-ring ap-ring--inner"></span>
+        <span class="ap-axis ap-axis--h"></span>
+        <span class="ap-axis ap-axis--v"></span>
+        <span class="ap-core"></span>
+        <span class="ap-tick ap-tick--a"></span>
+        <span class="ap-tick ap-tick--b"></span>
+        <span class="ap-tick ap-tick--c"></span>
+        <span class="ap-tick ap-tick--d"></span>
+      </figure>
+
+      <footer class="hero-foot">
+        <span>WORKSPACE · READY</span>
+        <span>仅限受邀账号</span>
+      </footer>
+    </aside>
+
+    <main class="login-panel">
+      <div class="login-card">
+        <div class="card-head">
+          <p class="eyebrow">STUDIO ACCESS</p>
+          <h2>进入工作室</h2>
+          <p class="card-sub">使用你的账号继续</p>
+        </div>
+
+        <div class="notice" id="loginNotice" role="status" hidden></div>
+        <div class="form-error" id="loginError" role="alert" hidden></div>
+
+        <form class="form" id="loginForm" novalidate>
+          <div class="field">
+            <label for="loginUsername">用户名</label>
+            <input class="input" id="loginUsername" name="username" type="text"
+                   autocomplete="username" maxlength="64" required
+                   spellcheck="false" autocapitalize="off">
+          </div>
+          <div class="field">
+            <label for="loginPassword">密码</label>
+            <div class="input-row">
+              <input class="input" id="loginPassword" name="password" type="password"
+                     autocomplete="current-password" maxlength="256" required>
+              <button class="reveal" id="togglePassword" type="button" aria-pressed="false">显示</button>
+            </div>
+          </div>
+          <button class="btn-primary" id="loginSubmit" type="submit">
+            <span class="btn-label">登录</span>
+            <span class="btn-arrow" aria-hidden="true">→</span>
+          </button>
+        </form>
+
+        <p class="card-foot">初始密码登录后需要立即更换。</p>
+      </div>
+      <p class="login-meta">SESSION SECURED · CSRF PROTECTED</p>
+    </main>
+
+  </div>
+</section>
+
+<!-- Forced password change ----------------------------------- -->
+<section class="view view-change" id="viewChange" hidden>
+  <div class="change-shell">
+    <div class="change-card">
+      <div class="change-head">
+        <span class="mark" aria-hidden="true"></span>
+        <p class="eyebrow">SECURITY CHECK</p>
+        <h2>先更新初始密码</h2>
+        <p class="change-sub">账号 <strong id="changeUsername">—</strong> 仍在使用初始密码。设置新密码后即可进入工作室。</p>
+      </div>
+
+      <div class="form-error" id="changeError" role="alert" hidden></div>
+
+      <form class="form" id="changeForm" novalidate>
+        <div class="field">
+          <label for="oldPassword">当前密码</label>
+          <input class="input" id="oldPassword" name="old_password" type="password"
+                 autocomplete="current-password" maxlength="256" required>
+        </div>
+        <div class="field">
+          <label for="newPassword">新密码 <span class="label-hint">至少 8 位</span></label>
+          <input class="input" id="newPassword" name="new_password" type="password"
+                 autocomplete="new-password" maxlength="256" required>
+        </div>
+        <div class="field">
+          <label for="confirmPassword">确认新密码</label>
+          <input class="input" id="confirmPassword" name="confirm_password" type="password"
+                 autocomplete="new-password" maxlength="256" required>
+        </div>
+        <button class="btn-primary" id="changeSubmit" type="submit">
+          <span class="btn-label">更新密码</span>
+          <span class="btn-arrow" aria-hidden="true">→</span>
+        </button>
+      </form>
+
+      <button class="ghost-link" id="changeLogout" type="button">退出登录</button>
+    </div>
+    <p class="login-meta">密码更新后需重新登录</p>
+  </div>
+</section>
+
+<!-- App shell ------------------------------------------------- -->
+<div class="view view-app" id="viewApp" hidden>
+  <div class="app-shell" id="appShell">
+    <div class="nav-backdrop" id="navBackdrop" hidden></div>
+
+    <aside class="sidebar" id="sidebar" aria-label="主导航">
+      <div class="side-top">
+        <a class="side-brand" href="#/draw">
+          <span class="mark mark--side" aria-hidden="true"></span>
+          <span class="side-brand-text">
+            <span class="side-wordmark">Laoyuan Image</span>
+            <span class="side-brand-sub">生图网关</span>
+          </span>
+        </a>
+        <button class="side-close" id="sideClose" type="button" aria-label="关闭导航">×</button>
+      </div>
+
+      <p class="nav-cap">工作区</p>
+      <nav class="side-nav" aria-label="工作区导航">
+        <a class="nav-item" href="#/draw" data-route="/draw">
+          <span class="nav-index" aria-hidden="true">01</span>
+          <span class="nav-main">
+            <span class="nav-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 3.5v3.2M12 17.3v3.2M3.5 12h3.2M17.3 12h3.2"></path>
+                <circle cx="12" cy="12" r="3.4"></circle>
+              </svg>
+            </span>
+            <span class="nav-label">画图</span>
+          </span>
+          <span class="nav-en" aria-hidden="true">Draw</span>
+        </a>
+        <a class="nav-item" href="#/gallery" data-route="/gallery">
+          <span class="nav-index" aria-hidden="true">02</span>
+          <span class="nav-main">
+            <span class="nav-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3.5" y="4.5" width="17" height="15" rx="2"></rect>
+                <circle cx="9" cy="9.6" r="1.5"></circle>
+                <path d="M4.5 16.6l4.4-4.1 3.3 3 2.6-2.3 4.7 4"></path>
+              </svg>
+            </span>
+            <span class="nav-label">画廊</span>
+          </span>
+          <span class="nav-en" aria-hidden="true">Gallery</span>
+        </a>
+        <a class="nav-item" href="#/creations" data-route="/creations">
+          <span class="nav-index" aria-hidden="true">03</span>
+          <span class="nav-main">
+            <span class="nav-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3.5 7.8h17v11.2a1.8 1.8 0 0 1-1.8 1.8H5.3a1.8 1.8 0 0 1-1.8-1.8z"></path>
+                <path d="M3.5 7.8L5.2 4h13.6l1.7 3.8"></path>
+                <path d="M9.5 12.4h5"></path>
+              </svg>
+            </span>
+            <span class="nav-label">我的创作</span>
+          </span>
+          <span class="nav-en" aria-hidden="true">Archive</span>
+        </a>
+        <a class="nav-item" href="#/admin" data-route="/admin" id="navAdmin" hidden>
+          <span class="nav-index" aria-hidden="true">04</span>
+          <span class="nav-main">
+            <span class="nav-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 7h9M17 7h3M4 17h3M11 17h9"></path>
+                <circle cx="15" cy="7" r="2"></circle>
+                <circle cx="9" cy="17" r="2"></circle>
+              </svg>
+            </span>
+            <span class="nav-label">管理</span>
+          </span>
+          <span class="nav-en" aria-hidden="true">Control</span>
+        </a>
+      </nav>
+
+      <div class="side-foot">
+        <div class="side-user">
+          <span class="avatar" id="sideAvatar" aria-hidden="true">L</span>
+          <span class="side-user-text">
+            <strong id="sideUsername">—</strong>
+            <span id="sideRole">成员</span>
+          </span>
+        </div>
+        <button class="logout-btn" id="logoutBtn" type="button">
+          <span class="logout-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M14 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4"></path>
+              <path d="M10 8l-4 4 4 4"></path>
+              <path d="M6 12h9"></path>
+            </svg>
+          </span>
+          <span>退出登录</span>
+        </button>
+      </div>
+    </aside>
+
+    <div class="app-main">
+      <header class="app-topbar">
+        <button class="menu-btn" id="menuBtn" type="button" aria-label="打开导航" aria-expanded="false">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 7h16M4 12h16M4 17h16"></path>
+          </svg>
+        </button>
+        <div class="crumb" aria-hidden="true">
+          <span class="crumb-root">工作台</span>
+          <span class="crumb-sep">/</span>
+          <span class="crumb-current" id="crumbCurrent">画图</span>
+        </div>
+        <div class="top-user">
+          <span class="quota" id="quota">每日额度 <strong id="quotaValue">—</strong></span>
+          <span class="top-user-inner">
+            <span class="avatar avatar--sm" id="topAvatar" aria-hidden="true">L</span>
+            <span class="top-user-text">
+              <strong id="topUsername">—</strong>
+              <span id="topRole">成员</span>
+            </span>
+          </span>
+        </div>
+      </header>
+
+      <main class="content" id="mainContent" tabindex="-1"></main>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script src="app.js"></script>
+</body>
+</html>
