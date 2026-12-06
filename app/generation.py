@@ -674,6 +674,33 @@ def list_generations(
     return {"items": _service(request).list_generations(user["id"], limit, before)}
 
 
+@api_router.get("/quota")
+def get_quota(
+    request: Request,
+    user: dict = Depends(auth.get_current_user),
+):
+    service = _service(request)
+    rows = db.query(
+        service.db_path,
+        "SELECT daily_image_limit FROM users WHERE id = ?",
+        (user["id"],),
+    )
+    if not rows:
+        raise HTTPException(status_code=404, detail="user not found")
+    daily_limit = int(rows[0][0])
+    used_rows = db.query(
+        service.db_path,
+        "SELECT images FROM usage WHERE user_id = ? AND day = ?",
+        (user["id"], db.usage_day()),
+    )
+    used_today = int(used_rows[0][0]) if used_rows else 0
+    return {
+        "daily_limit": daily_limit,
+        "used_today": used_today,
+        "remaining_today": max(0, daily_limit - used_today),
+    }
+
+
 @api_router.get("/{generation_id}")
 def get_generation(
     generation_id: str,

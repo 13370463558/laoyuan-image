@@ -335,6 +335,31 @@ def test_parameter_validation_rejects_bad_size(user_client):
     assert response.status_code == 400
 
 
+def test_quota_summary_returns_limit_used_and_remaining(user_client):
+    r = user_client.get("/api/generations/quota")
+    assert r.status_code == 200
+    data = r.json()
+    assert data["daily_limit"] == 50
+    assert data["used_today"] == 0
+    assert data["remaining_today"] == 50
+
+
+def test_quota_summary_counts_usage_today(user_client, db_path):
+    from app import db
+
+    db.execute(
+        db_path,
+        "INSERT INTO usage (user_id, day, images) VALUES (?, ?, ?)",
+        ("u-carol", db.usage_day(), 12),
+    )
+    r = user_client.get("/api/generations/quota")
+    assert r.status_code == 200
+    data = r.json()
+    assert data["daily_limit"] == 50
+    assert data["used_today"] == 12
+    assert data["remaining_today"] == 38
+
+
 @pytest.fixture
 def fake_client(db_path, sample_png_bytes):
     from app.main import create_app
