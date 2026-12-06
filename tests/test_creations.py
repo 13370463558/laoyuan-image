@@ -1,86 +1,11 @@
+import asyncio
 import time
 
 import pytest
-from fastapi.testclient import TestClient
-
-PASSWORD = "correct horse battery"
-MODEL = "workbuddy-ai/hy-image-3.5"
 
 
 def _csrf(client):
     return {"X-CSRF-Token": client.cookies.get("ly_csrf")}
-
-
-def _insert_user(db_path, username="carol", user_id="u-carol", role="user"):
-    from app import db
-    from app.auth import hash_password
-
-    now = int(time.time())
-    db.execute(
-        db_path,
-        "INSERT INTO users (id, username, password_hash, role, status, "
-        "must_change_password, daily_image_limit, created_at, last_login_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (user_id, username, hash_password(PASSWORD), role, "active", 0, 50, now, None),
-    )
-
-
-def _login(client, username):
-    response = client.post(
-        "/api/auth/login", json={"username": username, "password": PASSWORD}
-    )
-    assert response.status_code == 200
-    return client
-
-
-@pytest.fixture
-def user_client(client, db_path):
-    _insert_user(db_path, "carol", "u-carol")
-    return _login(client, "carol")
-
-
-@pytest.fixture
-def other_user_client(db_path):
-    from app.main import create_app
-
-    app = create_app(db_path=db_path)
-    with TestClient(app) as second:
-        _insert_user(db_path, "dave", "u-dave")
-        _login(second, "dave")
-        yield second
-
-
-@pytest.fixture
-def succeeded_generation(db_path, data_dir, sample_png_bytes):
-    from app import db, storage
-
-    generation_id = "gen-saved"
-    saved = storage.save_generation_image(
-        data_dir, "u-carol", generation_id, 0, sample_png_bytes, max_upload_mb=10
-    )
-    relative = saved.file_path.relative_to(data_dir.resolve()).as_posix()
-    now = int(time.time())
-    db.execute(
-        db_path,
-        "INSERT INTO generations (id, user_id, prompt, model, size, resolution, "
-        "quality, n, status, result_files, created_at, finished_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (
-            generation_id,
-            "u-carol",
-            "a red fox",
-            MODEL,
-            "1024x1024",
-            "1K",
-            "high",
-            1,
-            "succeeded",
-            f'["{relative}"]',
-            now,
-            now,
-        ),
-    )
-    return generation_id
 
 
 def _save(client, generation_id, index=None):
@@ -182,13 +107,13 @@ def test_cannot_save_other_users_or_unsucceeded_generation(user_client, db_path)
         db_path,
         "INSERT INTO generations (id, user_id, prompt, model, n, status, created_at) "
         "VALUES (?, ?, ?, ?, ?, ?, ?)",
-        ("gen-other", "u-dave", "p", MODEL, 1, "succeeded", now),
+        ("gen-other", "u-dave", "p", "workbuddy-ai/hy-image-3.5", 1, "succeeded", now),
     )
     db.execute(
         db_path,
         "INSERT INTO generations (id, user_id, prompt, model, n, status, created_at) "
         "VALUES (?, ?, ?, ?, ?, ?, ?)",
-        ("gen-queued", "u-carol", "p", MODEL, 1, "queued", now),
+        ("gen-queued", "u-carol", "p", "workbuddy-ai/hy-image-3.5", 1, "queued", now),
     )
 
     assert _save(user_client, "gen-other").status_code == 404
@@ -204,6 +129,39 @@ def test_creation_media_serves_png_and_thumb(user_client, succeeded_generation):
     thumb = user_client.get(creation["thumb_url"])
     assert thumb.status_code == 200
     assert thumb.headers["content-type"] == "image/webp"
+
+
+def test_expired_creation_media_is_not_served(
+    user_client, succeeded_generation, db_path
+):
+    from app import db
+
+    creation = _save(user_client, succeeded_generation).json()
+    db.execute(
+        db_path,
+        "UPDATE creations SET expires_at = ? WHERE id = ?",
+        (int(time.time()) - 1, creation["id"]),
+    )
+
+    assert user_client.get(creation["url"]).status_code == 404
+    assert user_client.get(creation["thumb_url"]).status_code == 404
+
+
+def test_save_and_delete_write_audit_log(
+    user_client, succeeded_generation, db_path
+):
+    from app import db
+
+    creation = _save(user_client, succeeded_generation).json()
+    user_client.delete(f"/api/creations/{creation['id']}", headers=_csrf(user_client))
+
+    rows = db.query(
+        db_path,
+        "SELECT action FROM audit_log WHERE target = ?",
+        (creation["id"],),
+    )
+    actions = {row[0] for row in rows}
+    assert {"creation_save", "creation_delete"} <= actions
 
 
 def test_saved_generation_original_survives_storage_cleanup(
@@ -242,6 +200,72 @@ def test_list_days_left_rounds_up_remaining_time(
 
     items = user_client.get("/api/creations").json()["items"]
     assert items[0]["days_left"] == 1
+
+
+def test_cursor_pages_same_second_saves(
+    user_client, succeeded_generation, db_path
+):
+    from app import db
+
+    creation_ids = []
+    for _ in range(3):
+        response = _save(user_client, succeeded_generation)
+        assert response.status_code == 200
+        creation_ids.append(response.json()["id"])
+    db.execute(
+        db_path,
+        "UPDATE creations SET saved_at = ?",
+        (int(time.time()),),
+    )
+
+    first = user_client.get("/api/creations", params={"limit": 2}).json()
+    assert len(first["items"]) == 2
+    assert first["next_cursor"]
+
+    second = user_client.get(
+        "/api/creations", params={"limit": 2, "cursor": first["next_cursor"]}
+    ).json()
+    assert len(second["items"]) == 1
+    assert second["next_cursor"] is None
+
+    seen = [item["id"] for item in first["items"] + second["items"]]
+    assert sorted(seen) == sorted(creation_ids)
+    assert len(set(seen)) == 3
+
+
+def test_invalid_cursor_is_rejected(user_client):
+    assert (
+        user_client.get("/api/creations", params={"cursor": "not-a-cursor"}).status_code
+        == 400
+    )
+
+
+@pytest.mark.asyncio
+async def test_cleanup_loop_runs_creation_and_storage_cleanup(monkeypatch):
+    from app import creations
+
+    calls = []
+    monkeypatch.setattr(
+        creations, "cleanup_expired", lambda db_path, data_dir: calls.append("creations")
+    )
+    monkeypatch.setattr(
+        creations.storage,
+        "cleanup_files",
+        lambda db_path, data_dir: calls.append("storage"),
+    )
+
+    task = asyncio.create_task(creations.cleanup_loop("db", "data", interval=0.01))
+    try:
+        for _ in range(100):
+            if {"creations", "storage"} <= set(calls):
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert {"creations", "storage"} <= set(calls)
 
 
 def test_cleanup_expired_creation(

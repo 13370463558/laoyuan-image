@@ -37,6 +37,27 @@ def _days_left(expires_at, now) -> int:
     return max(0, math.ceil((int(expires_at) - float(now)) / 86400))
 
 
+def _encode_cursor(saved_at, rowid) -> str:
+    return f"{int(saved_at)}:{int(rowid)}"
+
+
+def _decode_cursor(cursor) -> tuple[int, int]:
+    try:
+        saved_at_text, rowid_text = str(cursor).split(":", 1)
+        return int(saved_at_text), int(rowid_text)
+    except (TypeError, ValueError):
+        raise ValueError("invalid cursor") from None
+
+
+def _audit(db_path, actor_id, action, target, detail) -> None:
+    db.execute(
+        db_path,
+        "INSERT INTO audit_log (id, actor_id, action, target, detail, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (secrets.token_hex(16), actor_id, action, target, detail, int(time.time())),
+    )
+
+
 def _row_to_dict(row, now=None) -> dict:
     now = time.time() if now is None else now
     (
@@ -190,7 +211,7 @@ def save_creation(
         if value is not None
     }
     now = int(time.time())
-    expires_at = now + int(retention_days) * 86400
+    expires_at = now + max(1, int(retention_days)) * 86400
     try:
         db.execute(
             db_path,
@@ -213,20 +234,49 @@ def save_creation(
     except BaseException:
         _remove_paths(data_dir, [file_path, thumb_path])
         raise
+    try:
+        _audit(
+            db_path,
+            user_id,
+            "creation_save",
+            creation_id,
+            f"generation_id={generation_id} index={index}",
+        )
+    except Exception:  # noqa: BLE001 - audit must not fail an already-saved creation
+        logger.exception("could not record creation save %s", creation_id)
     return _row_to_dict(get_creation(db_path, creation_id))
 
 
-def list_creations(db_path, user_id, limit=50, before=None, now=None):
+def list_creations(db_path, user_id, limit=50, before=None, cursor=None, now=None):
+    """Return ``(items, next_cursor)`` using keyset pagination on safe boundary.
+
+    ``next_cursor`` is an opaque ``saved_at:rowid`` token so creations saved in
+    the same second are never skipped when the client pages.
+    """
     limit = max(1, min(int(limit), 100))
-    sql = f"SELECT {_CREATION_COLUMNS} FROM creations WHERE user_id = ?"
+    sql = f"SELECT rowid, {_CREATION_COLUMNS} FROM creations WHERE user_id = ?"
     params = [user_id]
-    if before is not None:
+    if cursor:
+        saved_at, rowid = _decode_cursor(cursor)
+        sql += " AND (saved_at < ? OR (saved_at = ? AND rowid < ?))"
+        params.extend([saved_at, saved_at, rowid])
+    elif before is not None:
         sql += " AND saved_at < ?"
         params.append(int(before))
     sql += " ORDER BY saved_at DESC, rowid DESC LIMIT ?"
     params.append(limit)
     now = time.time() if now is None else now
-    return [_row_to_dict(row, now) for row in db.query(db_path, sql, params)]
+    rows = db.query(db_path, sql, params)
+    items = []
+    next_cursor = None
+    for row in rows:
+        rowid = row[0]
+        item = _row_to_dict(row[1:], now)
+        items.append(item)
+        next_cursor = _encode_cursor(item["saved_at"], rowid)
+    if len(rows) < limit:
+        next_cursor = None
+    return items, next_cursor
 
 
 def delete_creation(db_path, data_dir, user_id, creation_id) -> None:
@@ -244,6 +294,10 @@ def delete_creation(db_path, data_dir, user_id, creation_id) -> None:
         (creation_id, user_id),
     )
     _remove_paths(data_dir, [file_path, thumb_path])
+    try:
+        _audit(db_path, user_id, "creation_delete", creation_id, "")
+    except Exception:  # noqa: BLE001 - audit must not fail an already-deleted creation
+        logger.exception("could not record creation delete %s", creation_id)
 
 
 def cleanup_expired(db_path, data_dir, now=None) -> int:
@@ -267,12 +321,16 @@ def cleanup_expired(db_path, data_dir, now=None) -> int:
     return removed
 
 
+def _run_cleanup(db_path, data_dir) -> None:
+    cleanup_expired(db_path, data_dir)
+    storage.cleanup_files(db_path, data_dir)
+
+
 async def cleanup_loop(db_path, data_dir, interval=3600) -> None:
-    """Hourly: drop expired creations, then sweep orphaned files."""
+    """Hourly: drop expired creations, then sweep orphaned files off the event loop."""
     while True:
         try:
-            cleanup_expired(db_path, data_dir)
-            storage.cleanup_files(db_path, data_dir)
+            await asyncio.to_thread(_run_cleanup, db_path, data_dir)
         except Exception:  # noqa: BLE001 - a cleanup failure must not kill the loop
             logger.exception("periodic cleanup failed")
         await asyncio.sleep(interval)
@@ -324,13 +382,20 @@ def list_creations_route(
     request: Request,
     limit: int = 50,
     before: int | None = None,
+    cursor: str | None = None,
     user: dict = Depends(auth.get_current_user),
 ):
-    return {
-        "items": list_creations(
-            request.app.state.db_path, user["id"], limit=limit, before=before
+    try:
+        items, next_cursor = list_creations(
+            request.app.state.db_path,
+            user["id"],
+            limit=limit,
+            before=before,
+            cursor=cursor,
         )
-    }
+    except ValueError:
+        raise HTTPException(status_code=400, detail="invalid cursor")
+    return {"items": items, "next_cursor": next_cursor}
 
 
 @api_router.delete("/{creation_id}")
@@ -374,12 +439,15 @@ def creation_thumb(
 def _media(request, creation_id, user, thumb):
     rows = db.query(
         request.app.state.db_path,
-        "SELECT user_id, file_path, thumb_path FROM creations WHERE id = ?",
+        "SELECT user_id, file_path, thumb_path, expires_at FROM creations "
+        "WHERE id = ?",
         (creation_id,),
     )
     if not rows:
         raise HTTPException(status_code=404, detail="creation not found")
-    owner_id, file_path, thumb_path = rows[0]
+    owner_id, file_path, thumb_path, expires_at = rows[0]
+    if int(expires_at) < int(time.time()):
+        raise HTTPException(status_code=404, detail="creation expired")
     if owner_id != user["id"] and user.get("role") != "admin":
         raise HTTPException(status_code=403, detail="forbidden")
     stored = thumb_path if thumb else file_path
