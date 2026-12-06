@@ -6,7 +6,7 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
-from app import admin, auth, config, creations, db, generation, users
+from app import admin, auth, config, creations, db, gallery, generation, users
 from app.config import DATA_DIR
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -63,6 +63,8 @@ def create_app(db_path=None, mcp_factory=None):
     application.include_router(generation.media_router)
     application.include_router(creations.api_router)
     application.include_router(creations.media_router)
+    application.include_router(gallery.api_router)
+    application.include_router(gallery.media_router)
     application.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
     return application
 

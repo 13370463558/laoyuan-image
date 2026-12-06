@@ -82,6 +82,17 @@ def other_user_client(db_path):
 
 
 @pytest.fixture
+def admin_client(db_path):
+    from app.main import create_app
+
+    app = create_app(db_path=db_path)
+    with TestClient(app) as second:
+        _insert_user(db_path, "root", "u-root", role="admin")
+        _login(second, "root")
+        yield second
+
+
+@pytest.fixture
 def succeeded_generation(db_path, data_dir, sample_png_bytes):
     from app import db, storage
 
@@ -120,6 +131,17 @@ def saved_creation(user_client, succeeded_generation):
     response = user_client.post(
         "/api/creations",
         json={"generation_id": succeeded_generation},
+        headers=_csrf(user_client),
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+@pytest.fixture
+def published_gallery(user_client, saved_creation):
+    response = user_client.post(
+        "/api/gallery",
+        json={"creation_id": saved_creation["id"]},
         headers=_csrf(user_client),
     )
     assert response.status_code == 200, response.text

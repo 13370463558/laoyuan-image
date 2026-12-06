@@ -8,7 +8,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from app import auth, db, users
+from app import auth, db, gallery, users
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 
@@ -171,9 +171,12 @@ def stats(request: Request, admin: dict = Depends(auth.require_admin)):
 
 
 @router.get("/gallery")
-def list_gallery(request: Request, admin: dict = Depends(auth.require_admin)):
-    # Task 8 wires gallery moderation; placeholder keeps the route reserved.
-    return {"items": []}
+def list_gallery(
+    request: Request,
+    limit: int = 100,
+    admin: dict = Depends(auth.require_admin),
+):
+    return {"items": gallery.list_admin_posts(_db_path(request), limit=limit)}
 
 
 @router.patch("/gallery/{post_id}")
@@ -183,4 +186,17 @@ def update_gallery(
     body: dict | None = None,
     admin: dict = Depends(auth.require_admin),
 ):
-    raise HTTPException(status_code=404, detail="gallery post not found")
+    db_path = _db_path(request)
+    if gallery.get_post(db_path, post_id) is None:
+        raise HTTPException(status_code=404, detail="gallery post not found")
+    if not auth.csrf_ok(request):
+        raise HTTPException(status_code=403, detail="csrf_failed")
+    status = (body or {}).get("status")
+    try:
+        return gallery.set_status(db_path, admin, post_id, status)
+    except gallery.GalleryNotFound:
+        raise HTTPException(status_code=404, detail="gallery post not found")
+    except PermissionError:
+        raise HTTPException(status_code=403, detail="admin required")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
