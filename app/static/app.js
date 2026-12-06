@@ -138,6 +138,13 @@
     mainContent: $('#mainContent'),
 
     toast: $('#toast'),
+
+    lightbox: $('#lightbox'),
+    lightboxFrame: $('.lightbox-frame'),
+    lightboxImage: $('#lightboxImage'),
+    lightboxCaption: $('#lightboxCaption'),
+    lightboxClose: $('#lightboxClose'),
+    lightboxDownload: $('#lightboxDownload'),
   };
 
   let toastTimer = 0;
@@ -281,6 +288,7 @@
     els.viewChange.hidden = name !== 'change';
     els.viewApp.hidden = name !== 'app';
     clearToast();
+    closeLightbox();
     closeNav();
     document.body.classList.remove('nav-locked');
 
@@ -531,6 +539,1331 @@
     announce(`已切换到${route.label}`);
   }
 
+  /* ----------------------------------------------------------
+     Draw view — composer, queue polling and results
+     ---------------------------------------------------------- */
+
+  const DRAW_MAX_REFS = 4;
+  const DRAW_MAX_UPLOAD = 10 * 1024 * 1024;
+  const DRAW_LAST_KEY = 'ly.draw.lastGeneration';
+
+  const DRAW_MODELS = [
+    ['workbuddy-ai/hy-image-3.5', '混元图像 3.5'],
+    ['workbuddy/hunyuan-image-alpha', '混元图像 Alpha'],
+    ['hhj/agnes-image-2.5-flash', 'Agnes 2.5 Flash'],
+    ['qwen/qwen-image-3.0', 'Qwen 图像 3.0'],
+  ];
+
+  const DRAW_SIZES = [
+    ['1024x1024', '1024 × 1024 方图'],
+    ['1536x1024', '1536 × 1024 横图'],
+    ['1024x1536', '1024 × 1536 竖图'],
+    ['16:9', '16:9 宽银幕'],
+    ['9:16', '9:16 竖屏'],
+    ['1:1', '1:1 正方形'],
+    ['4:3', '4:3 横向'],
+    ['3:4', '3:4 纵向'],
+  ];
+
+  const DRAW_RESOLUTIONS = [
+    ['auto', '自动'],
+    ['1K', '1K'],
+    ['2K', '2K'],
+    ['4K', '4K'],
+  ];
+
+  const DRAW_QUALITIES = [
+    ['auto', '自动'],
+    ['low', '低'],
+    ['medium', '中'],
+    ['high', '高'],
+    ['xhigh', '超高'],
+    ['max', '最高'],
+  ];
+
+  const DRAW_STATUS = {
+    queued: '排队中',
+    running: '生成中',
+    succeeded: '已完成',
+    failed: '未完成',
+  };
+
+  const DRAW_ERRORS = {
+    'daily quota exceeded': '今日额度已经用完。',
+    'prompt must be 1-2000 characters': '提示词需要 1–2000 个字。',
+    'model not allowed': '这个模型暂时不可用。',
+    'n must be between 1 and 4': '张数需要在 1–4 之间。',
+    'invalid size': '画面尺寸不正确，请重新选择。',
+    'invalid resolution': '分辨率不正确，请重新选择。',
+    'invalid quality': '质量选项不正确，请重新选择。',
+    'too many reference images': '参考图最多 4 张。',
+    'reference image too large': '单张参考图不能超过 10MB。',
+    'empty reference image': '参考图文件是空的，请换一张。',
+    'invalid reference image': '这张参考图无法读取，请换一张。',
+    'invalid image type': '只能上传图片文件。',
+    'invalid filename': '参考图文件名不正确。',
+    'user not available': '账号状态异常，请重新登录后再试。',
+    'generation not found': '这条生成记录已经不在了。',
+    'generation image not found': '这张图已经不在了。',
+    'generation is not ready': '作品还没有准备好，请稍后再试。',
+    'generation is missing': '作品文件已经不在了。',
+    'generation image is missing': '作品文件已经不在了。',
+    'generation has no images': '这次生成没有返回图片。',
+    'generation already saved': '已保存到我的创作，不能删除源记录。',
+    'generation still running': '还在生成中，暂时不能删除。',
+    forbidden: '没有权限进行这个操作。',
+  };
+
+  const DRAW_ICONS = {
+    download: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"></path><path d="M7.5 10.5 12 15l4.5-4.5"></path><path d="M5 19.5h14"></path></svg>',
+    save: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4.5h12v16l-6-3.6-6 3.6z"></path></svg>',
+    share: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14 5h5v5"></path><path d="M19 5l-7 7"></path><path d="M18 13.5V18a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 6 18V9a1.5 1.5 0 0 1 1.5-1.5H12"></path></svg>',
+    delete: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 7.5h14"></path><path d="M9.5 7.5V5h5v2.5"></path><path d="M7 7.5l.8 11h8.4l.8-11"></path><path d="M10.5 11v4.5M13.5 11v4.5"></path></svg>',
+    retry: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12a7 7 0 1 1-2.1-5"></path><path d="M19 4.5V9h-4.5"></path></svg>',
+    spark: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M12 3.5c.7 4.5 2.8 6.6 7.3 7.3-4.5.7-6.6 2.8-7.3 7.3-.7-4.5-2.8-6.6-7.3-7.3 4.5-.7 6.6-2.8 7.3-7.3Z"></path></svg>',
+    plus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M12 6v12M6 12h12"></path></svg>',
+  };
+
+  const draw = {
+    values: {
+      prompt: '',
+      model: DRAW_MODELS[0][0],
+      size: DRAW_SIZES[0][0],
+      resolution: 'auto',
+      quality: 'auto',
+      n: 1,
+    },
+    refs: [],
+    current: null,
+    els: {},
+    renderedKey: '',
+    pollTimer: 0,
+    loadingId: '',
+    refAlertTimer: 0,
+    submitting: false,
+    saved: new Set(),
+    shared: new Set(),
+    quota: null,
+  };
+
+  let lightboxTarget = null;
+  let lightboxReturnFocus = null;
+
+  function drawIcon(name) {
+    const span = el('span', 'draw-icon');
+    span.setAttribute('aria-hidden', 'true');
+    span.innerHTML = DRAW_ICONS[name] || '';
+    return span;
+  }
+
+  function modelLabel(model) {
+    const found = DRAW_MODELS.find((item) => item[0] === model);
+    return found ? found[1] : model || '默认模型';
+  }
+
+  function qualityLabel(quality) {
+    const found = DRAW_QUALITIES.find((item) => item[0] === quality);
+    return found ? found[1] : quality || '自动';
+  }
+
+  function pad2(value) {
+    return String(value).padStart(2, '0');
+  }
+
+  function aspectFor(size) {
+    if (!size) return '1 / 1';
+    const dimensions = /^(\d+)x(\d+)$/i.exec(size);
+    if (dimensions) return `${dimensions[1]} / ${dimensions[2]}`;
+    const named = {
+      '1:1': '1 / 1',
+      '16:9': '16 / 9',
+      '9:16': '9 / 16',
+      '4:3': '4 / 3',
+      '3:4': '3 / 4',
+      '3:2': '3 / 2',
+      '2:3': '2 / 3',
+    };
+    return named[size] || '1 / 1';
+  }
+
+  function formatClock(timestamp) {
+    if (!timestamp) return '—';
+    const date = new Date(Number(timestamp) * 1000);
+    if (Number.isNaN(date.getTime())) return '—';
+    return date.toLocaleTimeString('zh-CN', {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  }
+
+  function elapsedText(generation) {
+    const start = Number(generation.started_at || generation.created_at || 0);
+    if (!start) return '正在准备';
+    const seconds = Math.max(0, Math.floor(Date.now() / 1000 - start));
+    if (seconds < 60) return `已用时 ${seconds} 秒`;
+    return `已用时 ${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`;
+  }
+
+  function drawStoreKey() {
+    const owner = state.user && state.user.id ? state.user.id : 'anon';
+    return `${DRAW_LAST_KEY}.${owner}`;
+  }
+
+  function storedGenerationId() {
+    try {
+      return window.localStorage.getItem(drawStoreKey()) || '';
+    } catch {
+      return '';
+    }
+  }
+
+  function storeGenerationId(generationId) {
+    try {
+      if (generationId) window.localStorage.setItem(drawStoreKey(), generationId);
+      else window.localStorage.removeItem(drawStoreKey());
+    } catch {
+      /* storage can be unavailable; the page still works in-session */
+    }
+  }
+
+  function drawErrorMessage(error, fallback) {
+    if (!error) return fallback || '操作没有完成，请稍后重试。';
+    if (error.status === 0) return '无法连接服务器，请检查网络后重试。';
+    return DRAW_ERRORS[error.detail] || fallback || '操作没有完成，请稍后重试。';
+  }
+
+  function isActiveStatus(status) {
+    return status === 'queued' || status === 'running';
+  }
+
+  /* ---- Quota ------------------------------------------------- */
+
+  async function refreshDrawQuota() {
+    try {
+      const quota = await api('/api/generations/quota');
+      draw.quota = quota;
+      updateDrawQuota();
+    } catch (error) {
+      if (error.status === 401) return;
+      draw.quota = null;
+      updateDrawQuota(true);
+    }
+    updateSubmitAvailability();
+  }
+
+  function updateDrawQuota(failed) {
+    const ui = draw.els;
+    if (!ui.quotaCount) return;
+    if (!draw.quota) {
+      ui.quotaCount.textContent = '—';
+      ui.quotaUnit.textContent = '张';
+      ui.quotaBar.style.width = '0%';
+      ui.quotaNote.textContent = failed ? '额度暂时无法获取。' : '正在读取今日额度…';
+      ui.quotaNote.classList.remove('is-low');
+      return;
+    }
+    const limit = Number(draw.quota.daily_limit) || 0;
+    const remaining = Math.max(0, Number(draw.quota.remaining_today) || 0);
+    const used = Math.max(0, Number(draw.quota.used_today) || 0);
+    ui.quotaCount.textContent = String(remaining);
+    ui.quotaUnit.textContent = '张';
+    const percent = limit > 0 ? Math.min(100, (remaining / limit) * 100) : 0;
+    ui.quotaBar.style.width = `${percent}%`;
+    ui.quotaNote.textContent = `今日已用 ${used} 张 · 每日上限 ${limit} 张`;
+    ui.quotaNote.classList.toggle('is-low', remaining <= 0);
+  }
+
+  function updateSubmitAvailability() {
+    const ui = draw.els;
+    if (!ui.submit) return;
+    const active = Boolean(draw.current && isActiveStatus(draw.current.status));
+    const n = Number(draw.values.n) || 1;
+    const remaining = draw.quota ? Number(draw.quota.remaining_today) : null;
+    const insufficient = remaining !== null && remaining < n;
+    const blocked = draw.submitting || active || insufficient;
+
+    ui.submit.disabled = blocked;
+    ui.submit.classList.toggle('is-blocked', insufficient && !draw.submitting && !active);
+    if (draw.submitting) {
+      ui.submitLabel.textContent = '正在提交';
+      ui.submitMeta.textContent = '把参数交给工作室';
+    } else if (active) {
+      ui.submitLabel.textContent = '生成中…';
+      ui.submitMeta.textContent = '完成前无法提交新任务';
+    } else if (insufficient) {
+      ui.submitLabel.textContent = '额度不足';
+      ui.submitMeta.textContent = `今日只剩 ${remaining} 张`;
+    } else {
+      ui.submitLabel.textContent = '开始生成';
+      ui.submitMeta.textContent = `预计消耗 ${n} 张额度`;
+    }
+    if (draw.submitting || active) ui.submit.setAttribute('aria-busy', 'true');
+    else ui.submit.removeAttribute('aria-busy');
+  }
+
+  /* ---- Composer ---------------------------------------------- */
+
+  function fieldLabel(text, hint, htmlFor) {
+    const label = el('label', null, text);
+    if (htmlFor) label.htmlFor = htmlFor;
+    if (hint) label.append(el('span', 'label-hint', hint));
+    return label;
+  }
+
+  function makeSelectField(options, value, onchangeId, labelText) {
+    const field = el('div', 'field');
+    const selectId = `draw${onchangeId}`;
+    const label = fieldLabel(labelText, '', selectId);
+    const wrap = el('div', 'select-wrap');
+    const select = el('select', 'input select');
+    select.id = selectId;
+    for (const [optionValue, optionText] of options) {
+      const option = el('option', null, optionText);
+      option.value = optionValue;
+      select.append(option);
+    }
+    select.value = value;
+    wrap.append(select);
+    field.append(label, wrap);
+    return { field, select };
+  }
+
+  function buildComposer() {
+    const form = el('form', 'composer');
+    form.setAttribute('novalidate', '');
+    form.setAttribute('aria-label', '生成设置');
+    const scroll = el('div', 'composer-scroll');
+    const foot = el('div', 'composer-foot');
+
+    const head = el('header', 'composer-head');
+    head.append(
+      el('p', 'eyebrow', '01 / PROMPT'),
+      el('h2', 'composer-title', '写下你的画面'),
+    );
+    scroll.append(head);
+
+    /* Prompt */
+    const promptField = el('div', 'field');
+    const counter = el('span', 'label-hint char-count', '0 / 2000');
+    counter.setAttribute('aria-hidden', 'true');
+    const promptLabel = fieldLabel('提示词', '', 'drawPrompt');
+    promptLabel.append(counter);
+    const prompt = el('textarea', 'input textarea');
+    prompt.id = 'drawPrompt';
+    prompt.name = 'prompt';
+    prompt.rows = 5;
+    prompt.maxLength = 2000;
+    prompt.spellcheck = false;
+    prompt.placeholder = '例如：黄昏时的海边小站，暖色灯光，潮湿站台，胶片颗粒。';
+    prompt.value = draw.values.prompt;
+    promptField.append(promptLabel, prompt);
+    scroll.append(promptField);
+
+    function syncPrompt() {
+      draw.values.prompt = prompt.value;
+      const used = prompt.value.length;
+      counter.textContent = `${used} / 2000`;
+      counter.classList.toggle('is-warn', used > 1900);
+    }
+
+    prompt.addEventListener('input', () => {
+      syncPrompt();
+      clearDrawError();
+    });
+    syncPrompt();
+
+    /* References */
+    scroll.append(buildReferenceField());
+
+    /* Model / size / resolution / quality */
+    const config = el('div', 'draw-config');
+
+    const modelField = makeSelectField(
+      DRAW_MODELS.map(([value, label]) => [value, label]),
+      draw.values.model,
+      'Model',
+      '模型',
+    );
+    modelField.select.addEventListener('change', () => {
+      draw.values.model = modelField.select.value;
+    });
+    config.append(modelField.field);
+
+    const sizeField = makeSelectField(DRAW_SIZES, draw.values.size, 'Size', '画面尺寸');
+    sizeField.select.addEventListener('change', () => {
+      draw.values.size = sizeField.select.value;
+    });
+    config.append(sizeField.field);
+
+    const resolutionField = makeSelectField(
+      DRAW_RESOLUTIONS,
+      draw.values.resolution,
+      'Resolution',
+      '分辨率',
+    );
+    resolutionField.select.addEventListener('change', () => {
+      draw.values.resolution = resolutionField.select.value;
+    });
+    const qualityField = makeSelectField(
+      DRAW_QUALITIES,
+      draw.values.quality,
+      'Quality',
+      '画面质量',
+    );
+    qualityField.select.addEventListener('change', () => {
+      draw.values.quality = qualityField.select.value;
+    });
+    config.append(resolutionField.field, qualityField.field);
+
+    const nField = el('div', 'field field--wide');
+    nField.append(fieldLabel('张数', '一次最多 4 张'));
+    const seg = el('div', 'seg');
+    seg.setAttribute('role', 'radiogroup');
+    seg.setAttribute('aria-label', '生成张数');
+    const nButtons = [];
+    for (let count = 1; count <= 4; count += 1) {
+      const button = el('button', 'seg-btn', `×${count}`);
+      button.type = 'button';
+      button.setAttribute('role', 'radio');
+      button.setAttribute('aria-checked', String(count === draw.values.n));
+      button.addEventListener('click', () => {
+        draw.values.n = count;
+        for (const item of nButtons) {
+          item.setAttribute('aria-checked', String(item === button));
+        }
+        updateSubmitAvailability();
+      });
+      nButtons.push(button);
+      seg.append(button);
+    }
+    nField.append(seg);
+    config.append(nField);
+
+    scroll.append(config);
+    form.append(scroll, foot);
+
+    /* Quota */
+    const quota = el('div', 'draw-quota');
+    const qHead = el('div', 'dq-head');
+    const qCount = el('span', 'dq-count');
+    const qCountValue = el('strong', null, '—');
+    const qUnit = el('span', 'dq-unit', '张');
+    qCount.append(qCountValue, qUnit);
+    qHead.append(el('span', 'dq-label', '今日剩余'), qCount);
+    const qBar = el('div', 'dq-bar');
+    const qFill = el('span');
+    qBar.append(qFill);
+    const qNote = el('p', 'dq-note', '正在读取今日额度…');
+    quota.append(qHead, qBar, qNote);
+    foot.append(quota);
+
+    /* Submit */
+    const submit = el('button', 'btn-primary btn-generate');
+    submit.type = 'submit';
+    const submitText = el('span', 'btn-text');
+    const submitLabel = el('span', 'btn-label', '开始生成');
+    const submitMeta = el('span', 'btn-meta', '预计消耗 1 张额度');
+    submitText.append(submitLabel, submitMeta);
+    submit.append(submitText, drawIcon('spark'));
+    foot.append(submit);
+
+    const error = el('div', 'form-error draw-error');
+    error.hidden = true;
+    error.setAttribute('role', 'alert');
+    error.id = 'drawError';
+    foot.append(error);
+
+    form.addEventListener('submit', handleDrawSubmit);
+
+    draw.els.prompt = prompt;
+    draw.els.submit = submit;
+    draw.els.submitLabel = submitLabel;
+    draw.els.submitMeta = submitMeta;
+    draw.els.error = error;
+    draw.els.quotaCount = qCountValue;
+    draw.els.quotaUnit = qUnit;
+    draw.els.quotaBar = qFill;
+    draw.els.quotaNote = qNote;
+
+    return form;
+  }
+
+  function buildReferenceField() {
+    const field = el('div', 'field');
+    const label = el('div', 'ref-label');
+    label.append(
+      el('span', 'ref-label-text', '参考图'),
+      el('span', 'ref-label-hint', '最多 4 张 · 单张 ≤ 10MB'),
+    );
+
+    const zone = el('div', 'ref-zone');
+    zone.setAttribute('role', 'group');
+    zone.setAttribute('aria-label', '参考图，最多 4 张。可以把图片拖进来。');
+
+    const slots = el('div', 'ref-slots');
+    const meta = el('div', 'ref-meta');
+    const metaText = el('span', 'ref-meta-text', '拖拽图片到这里，或点击空位添加');
+    const metaRight = el('span', 'ref-meta-right');
+    const tally = el('span', 'ref-tally', `0 / ${DRAW_MAX_REFS}`);
+    const clear = el('button', 'ref-clear', '清空');
+    clear.type = 'button';
+    clear.hidden = true;
+    metaRight.append(tally, clear);
+    meta.append(metaText, metaRight);
+
+    const input = el('input', 'ref-input');
+    input.type = 'file';
+    input.accept = 'image/*';
+    input.multiple = true;
+    input.tabIndex = -1;
+
+    const alert = el('p', 'ref-alert');
+    alert.hidden = true;
+    alert.setAttribute('role', 'status');
+
+    zone.append(slots, meta, input);
+    field.append(label, zone, alert);
+
+    input.addEventListener('change', () => {
+      addReferenceFiles(input.files);
+      input.value = '';
+    });
+
+    zone.addEventListener('click', (event) => {
+      if (event.target.closest('button') || event.target.closest('.ref-slot.is-filled')) {
+        return;
+      }
+      input.click();
+    });
+
+    zone.addEventListener('dragover', (event) => {
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+      zone.classList.add('is-drag');
+    });
+    zone.addEventListener('dragleave', (event) => {
+      if (!zone.contains(event.relatedTarget)) zone.classList.remove('is-drag');
+    });
+    zone.addEventListener('drop', (event) => {
+      event.preventDefault();
+      zone.classList.remove('is-drag');
+      addReferenceFiles(event.dataTransfer ? event.dataTransfer.files : null);
+    });
+
+    clear.addEventListener('click', () => {
+      for (const ref of draw.refs) URL.revokeObjectURL(ref.url);
+      draw.refs = [];
+      hideRefAlert();
+      renderReferences();
+    });
+
+    draw.els.refSlots = slots;
+    draw.els.refTally = tally;
+    draw.els.refClear = clear;
+    draw.els.refInput = input;
+    draw.els.refAlert = alert;
+    renderReferences();
+    return field;
+  }
+
+  function renderReferences() {
+    const ui = draw.els;
+    if (!ui.refSlots) return;
+    ui.refSlots.replaceChildren();
+    for (let index = 0; index < DRAW_MAX_REFS; index += 1) {
+      const ref = draw.refs[index];
+      if (ref) {
+        const slot = el('div', 'ref-slot is-filled');
+        const img = el('img', 'ref-thumb');
+        img.src = ref.url;
+        img.alt = `参考图 ${index + 1}`;
+        const remove = el('button', 'ref-remove', '×');
+        remove.type = 'button';
+        remove.setAttribute('aria-label', `移除参考图 ${index + 1}`);
+        remove.addEventListener('click', () => {
+          URL.revokeObjectURL(ref.url);
+          draw.refs.splice(index, 1);
+          hideRefAlert();
+          renderReferences();
+        });
+        slot.append(img, remove);
+        ui.refSlots.append(slot);
+      } else {
+        const slot = el('button', 'ref-slot ref-slot--empty');
+        slot.type = 'button';
+        slot.setAttribute('aria-label', `添加第 ${index + 1} 张参考图`);
+        slot.append(drawIcon('plus'), el('span', 'ref-slot-index', pad2(index + 1)));
+        slot.addEventListener('click', () => {
+          if (ui.refInput) ui.refInput.click();
+        });
+        ui.refSlots.append(slot);
+      }
+    }
+    if (ui.refTally) ui.refTally.textContent = `${draw.refs.length} / ${DRAW_MAX_REFS}`;
+    if (ui.refClear) ui.refClear.hidden = draw.refs.length === 0;
+  }
+
+  function showRefAlert(message) {
+    const alert = draw.els.refAlert;
+    if (!alert) return;
+    alert.textContent = message;
+    alert.hidden = false;
+    window.clearTimeout(draw.refAlertTimer);
+    draw.refAlertTimer = window.setTimeout(hideRefAlert, 5000);
+  }
+
+  function hideRefAlert() {
+    window.clearTimeout(draw.refAlertTimer);
+    const alert = draw.els.refAlert;
+    if (!alert) return;
+    alert.hidden = true;
+    alert.textContent = '';
+  }
+
+  function addReferenceFiles(fileList) {
+    const incoming = Array.from(fileList || []);
+    if (!incoming.length) return;
+    const added = [];
+    let rejectedForLimit = 0;
+    let rejectedForType = false;
+    let rejectedForSize = false;
+
+    for (const file of incoming) {
+      if (draw.refs.length + added.length >= DRAW_MAX_REFS) {
+        rejectedForLimit += 1;
+        continue;
+      }
+      if (!file.type || !file.type.startsWith('image/')) {
+        rejectedForType = true;
+        continue;
+      }
+      if (file.size > DRAW_MAX_UPLOAD) {
+        rejectedForSize = true;
+        continue;
+      }
+      added.push(file);
+    }
+
+    for (const file of added) {
+      draw.refs.push({ file, url: URL.createObjectURL(file) });
+    }
+    renderReferences();
+
+    let message = '';
+    if (rejectedForLimit > 0) {
+      message = `参考图最多 4 张，超出的 ${rejectedForLimit} 张已忽略。`;
+    } else if (rejectedForSize) {
+      message = '单张参考图不能超过 10MB，已忽略过大的文件。';
+    } else if (rejectedForType) {
+      message = '只能上传图片文件，其他文件已忽略。';
+    }
+    if (message) {
+      showRefAlert(message);
+      toast(message);
+    } else if (added.length) {
+      hideRefAlert();
+    }
+  }
+
+  function showDrawError(message) {
+    const error = draw.els.error;
+    if (!error) return;
+    error.textContent = message;
+    error.hidden = false;
+    announce(message);
+  }
+
+  function clearDrawError() {
+    const error = draw.els.error;
+    if (!error) return;
+    error.hidden = true;
+    error.textContent = '';
+  }
+
+  /* ---- Stage ------------------------------------------------- */
+
+  function buildStageShell() {
+    const section = el('section', 'draw-stage');
+    section.setAttribute('aria-label', '当前生成任务');
+    const head = el('header', 'stage-head');
+    const left = el('div');
+    left.append(el('p', 'eyebrow', '02 / OUTPUT'), el('h2', 'stage-title', '当前任务'));
+    const hint = el('p', 'stage-hint', '等待下一次生成');
+    head.append(left, hint);
+    const body = el('div', 'draw-stage-body');
+    section.append(head, body);
+    draw.els.stageHint = hint;
+    draw.els.stageBody = body;
+    return section;
+  }
+
+  function buildStageEmpty() {
+    const wrap = el('div', 'stage-empty');
+    for (const corner of ['tl', 'tr', 'bl', 'br']) {
+      const mark = el('span', `ph-corner ph-corner--${corner}`);
+      mark.setAttribute('aria-hidden', 'true');
+      wrap.append(mark);
+    }
+    const inner = el('div', 'stage-empty-inner');
+    const orbit = el('div', 'stage-orbit');
+    orbit.setAttribute('aria-hidden', 'true');
+    orbit.append(
+      el('span', 'so-ring so-ring--outer'),
+      el('span', 'so-ring so-ring--mid'),
+      el('span', 'so-ring so-ring--inner'),
+      el('span', 'so-core'),
+    );
+    const tips = el('div', 'stage-tips');
+    for (const text of ['主体 · 光线 · 质感', '参考图最多 4 张', '一次最多 4 张']) {
+      const tip = el('span', 'stage-tip');
+      tip.append(el('span', 'tip-dot'), el('span', null, text));
+      tips.append(tip);
+    }
+    inner.append(
+      orbit,
+      el('p', 'eyebrow', 'STANDBY'),
+      el('h3', 'stage-empty-title', '画布还没有开始'),
+      el('p', 'stage-empty-note', '写下提示词，设定比例与质量，交给工作室去完成。'),
+      tips,
+    );
+    wrap.append(inner);
+    return wrap;
+  }
+
+  function buildStatusChip(status) {
+    const chip = el('span', `st st--${status}`);
+    chip.append(el('span', 'st-dot'), el('span', null, DRAW_STATUS[status] || status));
+    return chip;
+  }
+
+  function buildTaskPanel(generation) {
+    const panel = el('article', 'task');
+    const head = el('header', 'task-head');
+    const lead = el('div', 'task-lead');
+    const statusLine = el('div', 'task-status-line');
+    statusLine.append(
+      buildStatusChip(generation.status),
+      el('span', 'task-id', `#${String(generation.id).slice(0, 8)}`),
+    );
+    lead.append(el('p', 'eyebrow', 'CURRENT RUN'), statusLine);
+    head.append(lead);
+
+    if (isActiveStatus(generation.status)) {
+      const time = el('span', 'task-time', elapsedText(generation));
+      time.dataset.elapsed = '';
+      head.append(time);
+    } else {
+      head.append(
+        el(
+          'span',
+          'task-time',
+          `${generation.status === 'succeeded' ? '完成于' : '结束于'} ${formatClock(generation.finished_at || generation.created_at)}`,
+        ),
+      );
+    }
+    panel.append(head);
+
+    const prompt = el('p', 'task-prompt', generation.prompt || '');
+    prompt.title = generation.prompt || '';
+    panel.append(prompt);
+
+    const meta = el('div', 'task-meta');
+    const metaItems = [modelLabel(generation.model)];
+    if (generation.size) metaItems.push(generation.size.replace('x', ' × '));
+    if (generation.resolution && generation.resolution !== 'auto') {
+      metaItems.push(generation.resolution);
+    }
+    if (generation.quality && generation.quality !== 'auto') {
+      metaItems.push(`质量 ${qualityLabel(generation.quality)}`);
+    }
+    metaItems.push(`${Number(generation.n) || 1} 张`);
+    for (const text of metaItems) meta.append(el('span', 'meta-chip', text));
+    panel.append(meta);
+
+    if (isActiveStatus(generation.status)) {
+      const progress = el('div', 'task-progress');
+      progress.setAttribute('aria-hidden', 'true');
+      progress.append(el('span'));
+      panel.append(progress);
+    }
+    return panel;
+  }
+
+  function buildSkeleton(generation) {
+    const grid = el('div', 'skeleton-grid');
+    const count = Math.max(1, Number(generation.n) || 1);
+    grid.dataset.n = String(count);
+    for (let index = 0; index < count; index += 1) {
+      const cell = el('div', 'skeleton');
+      cell.style.setProperty('--ar', aspectFor(generation.size));
+      cell.append(el('span', 'skeleton-label', `显影中 · ${pad2(index + 1)}`));
+      grid.append(cell);
+    }
+    return grid;
+  }
+
+  function buildResults(generation) {
+    const wrap = el('div', 'results');
+    const cap = el('div', 'results-cap');
+    const capLeft = el('div');
+    capLeft.append(el('p', 'eyebrow', 'RESULTS / 生成结果'));
+    const hint =
+      Number(generation.n) > 1 || generation.results.length > 1
+        ? '点击看大图 · 删除会移除整组'
+        : '点击看大图';
+    cap.append(capLeft, el('span', 'results-hint', hint));
+    if (generation.results.length < Number(generation.n)) {
+      cap.append(
+        el(
+          'p',
+          'results-note',
+          `本次只返回了 ${generation.results.length} / ${generation.n} 张。`,
+        ),
+      );
+    }
+    const grid = el('div', 'result-grid');
+    grid.dataset.n = String(generation.results.length || generation.n || 1);
+    generation.results.forEach((result, index) => {
+      grid.append(buildResultCard(generation, index, result));
+    });
+    wrap.append(cap, grid);
+    return wrap;
+  }
+
+  function buildResultCard(generation, index, result) {
+    const card = el('article', 'result-card');
+    card.style.setProperty('--ar', aspectFor(generation.size));
+    card.style.setProperty('--i', String(index));
+
+    const media = el('button', 'result-media');
+    media.type = 'button';
+    media.setAttribute('aria-label', `查看第 ${index + 1} 张结果大图`);
+    const img = el('img', 'result-img');
+    img.src = result.thumb_url || result.url;
+    img.alt = `${String(generation.prompt || '').slice(0, 60)} · 第 ${index + 1} 张`;
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    let fellBack = false;
+    img.addEventListener('error', () => {
+      if (fellBack || !result.url) return;
+      fellBack = true;
+      img.src = result.url;
+    });
+    const badge = el('span', 'result-index', pad2(index + 1));
+    const zoom = el('span', 'result-zoom', '查看大图');
+    media.append(img, badge, zoom);
+    media.addEventListener('click', () => {
+      openLightbox(
+        result.url,
+        `${String(generation.prompt || '').slice(0, 120)} · 第 ${index + 1} 张`,
+        generation,
+        index,
+      );
+    });
+
+    const actionFor = (name, label, title) => {
+      const button = el('button', 'result-act');
+      button.type = 'button';
+      if (title) button.title = title;
+      const labelEl = el('span', 'result-act-label', label);
+      button.append(drawIcon(name), labelEl);
+      return { button, labelEl };
+    };
+
+    const actions = el('div', 'result-actions');
+    const download = actionFor('download', '下载', '下载原图');
+    download.button.addEventListener('click', () => downloadResult(generation, index));
+    const save = actionFor('save', '保存', '保存到我的创作');
+    const share = actionFor('share', '分享', '分享到画廊');
+    const remove = actionFor('delete', '删除', '删除整组生成记录');
+
+    actions.append(download.button, save.button, share.button, remove.button);
+
+    if (draw.saved.has(index)) {
+      save.button.classList.add('is-saved');
+      save.button.disabled = true;
+      save.labelEl.textContent = '已保存';
+    } else {
+      save.button.addEventListener('click', () =>
+        saveResult(generation, index, save.button, save.labelEl),
+      );
+    }
+
+    if (draw.shared.has(index)) {
+      share.button.classList.add('is-shared');
+      share.button.disabled = true;
+      share.labelEl.textContent = '已分享';
+    } else {
+      share.button.addEventListener('click', () =>
+        shareResult(generation, index, share.button, share.labelEl),
+      );
+    }
+
+    let armed = false;
+    let armTimer = 0;
+    const disarm = () => {
+      armed = false;
+      remove.button.classList.remove('is-danger');
+      remove.labelEl.textContent = '删除';
+    };
+    remove.button.addEventListener('click', () => {
+      if (!armed) {
+        armed = true;
+        remove.button.classList.add('is-danger');
+        remove.labelEl.textContent = '确认删除';
+        window.clearTimeout(armTimer);
+        armTimer = window.setTimeout(disarm, 3500);
+        return;
+      }
+      window.clearTimeout(armTimer);
+      disarm();
+      deleteGeneration(generation, remove.button);
+    });
+
+    card.append(media, actions);
+    return card;
+  }
+
+  function buildFailure(generation) {
+    const card = el('div', 'fail-card');
+    card.append(
+      el('p', 'eyebrow', 'GENERATION FAILED'),
+      el('h3', 'fail-title', '这次生成没有完成'),
+      el(
+        'p',
+        'fail-detail',
+        String(generation.error || '模型没有返回可用的结果。').slice(0, 300),
+      ),
+    );
+    const actions = el('div', 'fail-actions');
+    const retry = el('button', 'action-btn action-btn--primary');
+    retry.type = 'button';
+    retry.append(drawIcon('retry'), el('span', null, '重试'));
+    retry.addEventListener('click', () => retryGeneration(generation, retry));
+    const remove = el('button', 'action-btn action-btn--ghost');
+    remove.type = 'button';
+    remove.append(drawIcon('delete'), el('span', null, '移除记录'));
+    remove.addEventListener('click', () => deleteGeneration(generation, remove));
+    actions.append(retry, remove);
+    card.append(actions);
+    return card;
+  }
+
+  function renderStage() {
+    const body = draw.els.stageBody;
+    if (!body) return;
+    const generation = draw.current;
+    const key = generation
+      ? `${generation.id}:${generation.status}:${(generation.results || []).length}`
+      : 'idle';
+    if (key === draw.renderedKey) {
+      updateTaskTime();
+      return;
+    }
+    draw.renderedKey = key;
+    body.replaceChildren();
+    if (draw.els.stageHint) {
+      if (!generation) draw.els.stageHint.textContent = '等待下一次生成';
+      else if (isActiveStatus(generation.status)) draw.els.stageHint.textContent = '状态每 2 秒自动刷新';
+      else draw.els.stageHint.textContent = '本次任务已结束';
+    }
+
+    if (!generation) {
+      body.append(buildStageEmpty());
+      return;
+    }
+    body.append(buildTaskPanel(generation));
+    if (isActiveStatus(generation.status)) {
+      body.append(buildSkeleton(generation));
+    } else if (generation.status === 'succeeded') {
+      body.append(buildResults(generation));
+    } else if (generation.status === 'failed') {
+      body.append(buildFailure(generation));
+    }
+  }
+
+  function updateTaskTime() {
+    const generation = draw.current;
+    if (!generation || !draw.els.stageBody) return;
+    if (!isActiveStatus(generation.status)) return;
+    const node = $('[data-elapsed]', draw.els.stageBody);
+    if (node) node.textContent = elapsedText(generation);
+  }
+
+  /* ---- Generation actions ------------------------------------ */
+
+  function buildGenerationForm(payload) {
+    const data = new FormData();
+    data.append('prompt', payload.prompt);
+    if (payload.model) data.append('model', payload.model);
+    if (payload.size) data.append('size', payload.size);
+    if (payload.resolution) data.append('resolution', payload.resolution);
+    if (payload.quality) data.append('quality', payload.quality);
+    data.append('n', String(payload.n || 1));
+    for (const ref of payload.refs || []) {
+      data.append('reference_images', ref.file, ref.file.name);
+    }
+    return data;
+  }
+
+  async function submitGenerationPayload(payload) {
+    const response = await api('/api/generations', {
+      method: 'POST',
+      body: buildGenerationForm(payload),
+    });
+    const now = Math.floor(Date.now() / 1000);
+    const generation = {
+      id: response.id,
+      status: response.status || 'queued',
+      prompt: payload.prompt,
+      model: payload.model,
+      size: payload.size || null,
+      resolution: payload.resolution || null,
+      quality: payload.quality || null,
+      n: Number(payload.n) || 1,
+      results: [],
+      error: null,
+      created_at: now,
+      started_at: null,
+      finished_at: null,
+    };
+    beginGeneration(generation);
+    return generation;
+  }
+
+  function beginGeneration(generation) {
+    const previousId = draw.current ? draw.current.id : null;
+    if (previousId !== generation.id) {
+      draw.saved.clear();
+      draw.shared.clear();
+    }
+    stopPolling();
+    draw.current = generation;
+    storeGenerationId(generation.id);
+    draw.renderedKey = '';
+    renderStage();
+    updateSubmitAvailability();
+    startPolling(0);
+    refreshDrawQuota();
+  }
+
+  async function handleDrawSubmit(event) {
+    event.preventDefault();
+    if (!draw.els.submit || draw.els.submit.disabled) return;
+
+    clearDrawError();
+    const prompt = draw.values.prompt.trim();
+    const n = Number(draw.values.n) || 1;
+
+    if (!prompt) {
+      showDrawError('先写一句提示词，再开始生成。');
+      if (draw.els.prompt) draw.els.prompt.focus();
+      return;
+    }
+    if (draw.quota && Number(draw.quota.remaining_today) < n) {
+      showDrawError(`今日只剩 ${draw.quota.remaining_today} 张额度，不够本次的 ${n} 张。`);
+      return;
+    }
+
+    draw.submitting = true;
+    updateSubmitAvailability();
+    try {
+      await submitGenerationPayload({
+        prompt,
+        model: draw.values.model,
+        size: draw.values.size,
+        resolution: draw.values.resolution,
+        quality: draw.values.quality,
+        n,
+        refs: draw.refs.slice(),
+      });
+      draw.submitting = false;
+      updateSubmitAvailability();
+    } catch (error) {
+      draw.submitting = false;
+      const message = drawErrorMessage(error, '生成没有提交成功，请稍后再试。');
+      showDrawError(message);
+      toast(message);
+      updateSubmitAvailability();
+    }
+  }
+
+  async function saveResult(generation, index, button, labelEl) {
+    if (button.disabled) return;
+    button.disabled = true;
+    try {
+      await api('/api/creations', {
+        method: 'POST',
+        body: JSON.stringify({ generation_id: generation.id, index }),
+      });
+      draw.saved.add(index);
+      button.classList.add('is-saved');
+      labelEl.textContent = '已保存';
+      toast('已保存到我的创作');
+    } catch (error) {
+      button.disabled = false;
+      toast(drawErrorMessage(error, '保存没有完成，请稍后再试。'));
+    }
+  }
+
+  async function shareResult(generation, index, button, labelEl) {
+    if (button.disabled) return;
+    button.disabled = true;
+    try {
+      await api('/api/gallery', {
+        method: 'POST',
+        body: JSON.stringify({ generation_id: generation.id, index }),
+      });
+      draw.shared.add(index);
+      button.classList.add('is-shared');
+      labelEl.textContent = '已分享';
+      toast('已分享到画廊');
+    } catch (error) {
+      button.disabled = false;
+      toast(drawErrorMessage(error, '分享没有完成，请稍后再试。'));
+    }
+  }
+
+  async function deleteGeneration(generation, button) {
+    if (button) button.disabled = true;
+    try {
+      await api(`/api/generations/${encodeURIComponent(generation.id)}`, {
+        method: 'DELETE',
+      });
+      if (draw.current && draw.current.id === generation.id) {
+        stopPolling();
+        draw.current = null;
+        draw.renderedKey = '';
+        draw.saved.clear();
+        draw.shared.clear();
+        storeGenerationId('');
+        renderStage();
+        updateSubmitAvailability();
+        refreshDrawQuota();
+      }
+      toast('已删除这组生成记录');
+    } catch (error) {
+      if (button) button.disabled = false;
+      toast(drawErrorMessage(error, '删除没有完成，请稍后再试。'));
+    }
+  }
+
+  async function retryGeneration(generation, button) {
+    if (draw.submitting) return;
+    const n = Number(generation.n) || 1;
+    if (draw.quota && Number(draw.quota.remaining_today) < n) {
+      toast(`今日只剩 ${draw.quota.remaining_today} 张额度，不够本次的 ${n} 张。`);
+      return;
+    }
+    draw.submitting = true;
+    updateSubmitAvailability();
+    button.disabled = true;
+    try {
+      await submitGenerationPayload({
+        prompt: generation.prompt,
+        model: generation.model || draw.values.model,
+        size: generation.size || draw.values.size,
+        resolution: generation.resolution || draw.values.resolution,
+        quality: generation.quality || draw.values.quality,
+        n,
+        refs: draw.refs.slice(),
+      });
+      if (generation.status === 'failed') {
+        api(`/api/generations/${encodeURIComponent(generation.id)}`, {
+          method: 'DELETE',
+        }).catch(() => {});
+      }
+      toast('已经重新提交');
+    } catch (error) {
+      button.disabled = false;
+      toast(drawErrorMessage(error, '重试没有提交成功，请稍后再试。'));
+    } finally {
+      draw.submitting = false;
+      updateSubmitAvailability();
+    }
+  }
+
+  /* ---- Polling ----------------------------------------------- */
+
+  function stopPolling() {
+    if (draw.pollTimer) {
+      window.clearTimeout(draw.pollTimer);
+      draw.pollTimer = 0;
+    }
+  }
+
+  function startPolling(delay) {
+    stopPolling();
+    draw.pollTimer = window.setTimeout(pollGeneration, delay || 0);
+  }
+
+  async function pollGeneration() {
+    draw.pollTimer = 0;
+    const generation = draw.current;
+    if (!generation || !state.user) {
+      stopPolling();
+      return;
+    }
+    const id = generation.id;
+    try {
+      const fresh = await api(`/api/generations/${encodeURIComponent(id)}`);
+      if (!draw.current || draw.current.id !== id) return;
+      const previousStatus = draw.current.status;
+      draw.current = fresh;
+      renderStage();
+      updateSubmitAvailability();
+
+      if (fresh.status === 'succeeded' || fresh.status === 'failed') {
+        stopPolling();
+        refreshDrawQuota();
+        if (fresh.status === 'succeeded' && previousStatus !== 'succeeded') {
+          toast('作品已经生成');
+          announce('生成完成，结果已经可以查看。');
+        } else if (fresh.status === 'failed' && previousStatus !== 'failed') {
+          toast('这次生成没有完成');
+        }
+      } else {
+        draw.pollTimer = window.setTimeout(pollGeneration, 2000);
+      }
+    } catch (error) {
+      if (error.status === 404 || error.status === 403) {
+        stopPolling();
+        draw.current = null;
+        draw.renderedKey = '';
+        draw.saved.clear();
+        draw.shared.clear();
+        storeGenerationId('');
+        renderStage();
+        updateSubmitAvailability();
+        if (error.status === 404) toast('上次的生成记录已经不在了');
+        return;
+      }
+      if (error.status === 401) return;
+      draw.pollTimer = window.setTimeout(pollGeneration, 2500);
+    }
+  }
+
+  function restoreLastGeneration() {
+    const id = storedGenerationId();
+    if (!id || draw.loadingId) return;
+    draw.loadingId = id;
+    api(`/api/generations/${encodeURIComponent(id)}`)
+      .then((generation) => {
+        if (!draw.els.stageBody || !draw.els.stageBody.isConnected) return;
+        draw.current = generation;
+        draw.renderedKey = '';
+        renderStage();
+        updateSubmitAvailability();
+        if (isActiveStatus(generation.status)) startPolling(0);
+      })
+      .catch((error) => {
+        if (error.status === 404 || error.status === 403) storeGenerationId('');
+      })
+      .finally(() => {
+        draw.loadingId = '';
+      });
+  }
+
+  /* ---- Downloads + lightbox ---------------------------------- */
+
+  function downloadFilename(generation, index) {
+    const shortId = String(generation.id || 'image').slice(0, 8);
+    return `laoyuan-${shortId}-${pad2(index + 1)}.png`;
+  }
+
+  async function downloadUrl(url, filename, toastMessage) {
+    if (!url) return;
+    try {
+      const response = await fetch(url, { credentials: 'same-origin' });
+      if (!response.ok) throw new Error('download failed');
+      const blob = await response.blob();
+      const objectUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = filename;
+      link.rel = 'noopener';
+      document.body.append(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+      toast(toastMessage || '已开始下载');
+    } catch {
+      toast('下载没有开始，请稍后再试。');
+    }
+  }
+
+  function downloadResult(generation, index) {
+    const result = generation.results[index];
+    if (!result) return;
+    downloadUrl(result.url, downloadFilename(generation, index));
+  }
+
+  function openLightbox(url, caption, generation, index) {
+    if (!els.lightbox || !url) return;
+    lightboxTarget = {
+      url,
+      filename: downloadFilename(generation, index),
+    };
+    lightboxReturnFocus = document.activeElement;
+    els.lightboxImage.src = url;
+    els.lightboxImage.alt = caption;
+    els.lightboxCaption.textContent = caption;
+    els.lightbox.hidden = false;
+    document.body.classList.add('lightbox-open');
+    els.lightboxClose.focus({ preventScroll: true });
+  }
+
+  function closeLightbox() {
+    if (!els.lightbox || els.lightbox.hidden) return;
+    els.lightbox.hidden = true;
+    els.lightboxImage.src = '';
+    els.lightboxCaption.textContent = '';
+    lightboxTarget = null;
+    document.body.classList.remove('lightbox-open');
+    if (lightboxReturnFocus && lightboxReturnFocus.isConnected) {
+      lightboxReturnFocus.focus({ preventScroll: true });
+    }
+    lightboxReturnFocus = null;
+  }
+
+  /* ---- View entry -------------------------------------------- */
+
+  function renderDrawView(body) {
+    const page = body.closest('.page');
+    if (page) page.classList.add('page--draw');
+
+    draw.els = {};
+    draw.renderedKey = '';
+    if (
+      draw.current &&
+      state.user &&
+      draw.current.user_id &&
+      draw.current.user_id !== state.user.id
+    ) {
+      stopPolling();
+      draw.current = null;
+      draw.saved.clear();
+      draw.shared.clear();
+    }
+
+    const layout = el('div', 'draw-layout');
+    layout.append(buildComposer(), buildStageShell());
+    body.append(layout);
+
+    updateDrawQuota();
+    renderStage();
+    updateSubmitAvailability();
+    refreshDrawQuota();
+
+    if (draw.current) {
+      if (isActiveStatus(draw.current.status)) startPolling(2000);
+    } else {
+      restoreLastGeneration();
+    }
+  }
+
+  customViews.set('/draw', renderDrawView);
+
   function onHashChange() {
     if (!state.user) return;
     if (state.user.must_change_password) {
@@ -757,7 +2090,20 @@
     item.addEventListener('click', closeNav);
   }
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') closeNav();
+    if (event.key !== 'Escape') return;
+    if (els.lightbox && !els.lightbox.hidden) {
+      closeLightbox();
+      return;
+    }
+    closeNav();
+  });
+
+  els.lightbox.addEventListener('click', (event) => {
+    if (event.target === els.lightbox) closeLightbox();
+  });
+  els.lightboxClose.addEventListener('click', closeLightbox);
+  els.lightboxDownload.addEventListener('click', () => {
+    if (lightboxTarget) downloadUrl(lightboxTarget.url, lightboxTarget.filename);
   });
   window.addEventListener('hashchange', onHashChange);
   window.addEventListener('resize', () => {

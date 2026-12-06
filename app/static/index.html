@@ -279,6 +279,18 @@
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
+<!-- Full-size preview ----------------------------------------- -->
+<div class="lightbox" id="lightbox" hidden>
+  <div class="lightbox-frame" role="dialog" aria-modal="true" aria-labelledby="lightboxCaption">
+    <button class="lightbox-close" id="lightboxClose" type="button" aria-label="关闭大图">×</button>
+    <img class="lightbox-img" id="lightboxImage" alt="">
+    <div class="lightbox-bar">
+      <p class="lightbox-caption" id="lightboxCaption"></p>
+      <button class="lightbox-download" id="lightboxDownload" type="button">下载原图</button>
+    </div>
+  </div>
+</div>
+
 <script src="app.js"></script>
 </body>
 </html>
