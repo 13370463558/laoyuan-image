@@ -1,0 +1,175 @@
+"""Admin API: user management, statistics and gallery moderation."""
+
+import os
+import secrets
+import time
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, Field
+
+from app import auth, db, users
+
+router = APIRouter(prefix="/api/admin", tags=["admin"])
+
+
+class CreateUserBody(BaseModel):
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=256)
+    role: str = "user"
+    daily_image_limit: int = users.DEFAULT_DAILY_LIMIT
+
+
+class UpdateUserBody(BaseModel):
+    status: str | None = None
+    daily_image_limit: int | None = None
+    role: str | None = None
+    password: str | None = None
+
+
+def _db_path(request: Request):
+    return request.app.state.db_path
+
+
+def _audit(db_path, actor_id, action: str, target: str, detail: str = "") -> None:
+    db.execute(
+        db_path,
+        "INSERT INTO audit_log (id, actor_id, action, target, detail, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (
+            secrets.token_hex(16),
+            actor_id,
+            action,
+            target,
+            detail,
+            int(time.time()),
+        ),
+    )
+
+
+@router.get("/users")
+def list_users(request: Request, admin: dict = Depends(auth.require_admin)):
+    return {"users": users.list_users(_db_path(request))}
+
+
+@router.post("/users")
+def create_user(
+    body: CreateUserBody,
+    request: Request,
+    admin: dict = Depends(auth.require_admin),
+):
+    db_path = _db_path(request)
+    try:
+        created = users.create_user(
+            db_path,
+            body.username,
+            body.password,
+            body.role,
+            body.daily_image_limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    _audit(db_path, admin["id"], "create_user", created["username"])
+    return created
+
+
+@router.patch("/users/{user_id}")
+def update_user(
+    user_id: str,
+    body: UpdateUserBody,
+    request: Request,
+    admin: dict = Depends(auth.require_admin),
+):
+    db_path = _db_path(request)
+    if user_id == admin["id"]:
+        if body.status is not None and body.status != "active":
+            raise HTTPException(status_code=400, detail="cannot disable self")
+        if body.role is not None and body.role != "admin":
+            raise HTTPException(status_code=400, detail="cannot demote self")
+    try:
+        updated = users.update_user(
+            db_path,
+            user_id,
+            status=body.status,
+            daily_image_limit=body.daily_image_limit,
+            role=body.role,
+            password=body.password,
+        )
+    except KeyError:
+        raise HTTPException(status_code=404, detail="user not found")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    _audit(db_path, admin["id"], "update_user", updated["username"])
+    return updated
+
+
+@router.delete("/users/{user_id}")
+def delete_user(
+    user_id: str,
+    request: Request,
+    admin: dict = Depends(auth.require_admin),
+):
+    if user_id == admin["id"]:
+        raise HTTPException(status_code=400, detail="cannot delete self")
+    db_path = _db_path(request)
+    try:
+        users.delete_user(db_path, user_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="user not found")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    _audit(db_path, admin["id"], "delete_user", user_id)
+    return {"ok": True}
+
+
+@router.get("/stats")
+def stats(request: Request, admin: dict = Depends(auth.require_admin)):
+    db_path = _db_path(request)
+    user_count = int(db.query(db_path, "SELECT COUNT(*) FROM users")[0][0])
+    today = time.strftime("%Y-%m-%d")
+    today_images = int(
+        db.query(
+            db_path,
+            "SELECT COALESCE(SUM(images), 0) FROM usage WHERE day = ?",
+            (today,),
+        )[0][0]
+    )
+
+    storage_bytes = 0
+    for (file_path,) in db.query(db_path, "SELECT file_path FROM creations"):
+        try:
+            storage_bytes += os.path.getsize(file_path)
+        except OSError:
+            continue
+
+    counts = {"queued": 0, "running": 0}
+    for status, count in db.query(
+        db_path,
+        "SELECT status, COUNT(*) FROM generations "
+        "WHERE status IN ('queued', 'running') GROUP BY status",
+    ):
+        if status in counts:
+            counts[status] = int(count)
+
+    return {
+        "users": user_count,
+        "today_images": today_images,
+        "storage_bytes": storage_bytes,
+        "queued": counts["queued"],
+        "running": counts["running"],
+    }
+
+
+@router.get("/gallery")
+def list_gallery(request: Request, admin: dict = Depends(auth.require_admin)):
+    # Task 8 wires gallery moderation; placeholder keeps the route reserved.
+    return {"items": []}
+
+
+@router.patch("/gallery/{post_id}")
+def update_gallery(
+    post_id: str,
+    request: Request,
+    body: dict | None = None,
+    admin: dict = Depends(auth.require_admin),
+):
+    raise HTTPException(status_code=404, detail="gallery post not found")
