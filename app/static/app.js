@@ -154,6 +154,7 @@
     lightboxPrompt: $('#lightboxPrompt'),
     lightboxFacts: $('#lightboxFacts'),
     lightboxActions: $('#lightboxActions'),
+    lightboxMobileCta: $('#lightboxMobileCta'),
   };
 
   let toastTimer = 0;
@@ -634,6 +635,7 @@
     spark: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M12 3.5c.7 4.5 2.8 6.6 7.3 7.3-4.5.7-6.6 2.8-7.3 7.3-.7-4.5-2.8-6.6-7.3-7.3 4.5-.7 6.6-2.8 7.3-7.3Z"></path></svg>',
     plus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M12 6v12M6 12h12"></path></svg>',
     copy: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="8.5" y="8.5" width="11" height="11" rx="2"></rect><path d="M15.5 8.5v-2a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"></path></svg>',
+    hide: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 12s3-6.5 8.5-6.5S20.5 12 20.5 12s-3 6.5-8.5 6.5S3.5 12 3.5 12Z"></path><path d="M4 20 20 4"></path></svg>',
   };
 
   const draw = {
@@ -659,6 +661,7 @@
     sharedGroup: false,
     quota: null,
     prefill: false,
+    prefillNotice: null,
   };
 
   let lightboxTarget = null;
@@ -813,6 +816,7 @@
     draw.quota = null;
     draw.submitting = false;
     draw.prefill = false;
+    draw.prefillNotice = null;
 
     const ui = draw.els;
     if (ui.prompt) ui.prompt.value = '';
@@ -943,6 +947,22 @@
       el('h2', 'composer-title', '写下你的画面'),
     );
     scroll.append(head);
+
+    const prefillNote = el('div', 'prefill-note');
+    prefillNote.hidden = true;
+    prefillNote.setAttribute('role', 'status');
+    const prefillText = el('p', 'prefill-note-text');
+    const prefillBody = el('div', 'prefill-note-body');
+    prefillBody.append(el('p', 'prefill-note-title', '已填入同款参数'), prefillText);
+    const prefillClose = el('button', 'prefill-note-close', '×');
+    prefillClose.type = 'button';
+    prefillClose.setAttribute('aria-label', '关闭提示');
+    prefillClose.addEventListener('click', () => {
+      prefillNote.hidden = true;
+      draw.prefillNotice = null;
+    });
+    prefillNote.append(drawIcon('spark'), prefillBody, prefillClose);
+    scroll.append(prefillNote);
 
     /* Prompt */
     const promptField = el('div', 'field');
@@ -1078,6 +1098,8 @@
     form.addEventListener('submit', handleDrawSubmit);
 
     draw.els.prompt = prompt;
+    draw.els.prefillNote = prefillNote;
+    draw.els.prefillText = prefillText;
     draw.els.submit = submit;
     draw.els.submitLabel = submitLabel;
     draw.els.submitMeta = submitMeta;
@@ -2020,6 +2042,27 @@
     downloadUrl(result.url, downloadFilename(generation, index));
   }
 
+  function buildLightboxAction(action, extraClass) {
+    const button = el(
+      'button',
+      `lb-action${action.tone ? ` lb-action--${action.tone}` : ''}${
+        extraClass ? ` ${extraClass}` : ''
+      }`,
+    );
+    button.type = 'button';
+    if (action.icon) button.append(collectionIcon(action.icon));
+    const labelEl = el('span', 'lb-action-label', action.label);
+    button.append(labelEl);
+    if (action.confirmLabel) {
+      armResultAction(button, labelEl, action.label, action.confirmLabel, () =>
+        action.onClick(button, labelEl),
+      );
+    } else {
+      button.addEventListener('click', () => action.onClick(button, labelEl));
+    }
+    return button;
+  }
+
   function renderLightbox() {
     if (!lightboxView || !els.lightboxImage) return;
     const items = lightboxView.items || [];
@@ -2061,6 +2104,10 @@
       els.lightboxPrompt.textContent = '';
       els.lightboxFacts.replaceChildren();
       els.lightboxActions.replaceChildren();
+      if (els.lightboxMobileCta) {
+        els.lightboxMobileCta.replaceChildren();
+        els.lightboxMobileCta.hidden = true;
+      }
       return;
     }
 
@@ -2078,24 +2125,24 @@
 
     els.lightboxActions.replaceChildren();
     for (const action of detail.actions || []) {
-      const button = el(
-        'button',
-        `lb-action${action.tone ? ` lb-action--${action.tone}` : ''}`,
-      );
-      button.type = 'button';
-      if (action.icon) button.append(collectionIcon(action.icon));
-      const labelEl = el('span', 'lb-action-label', action.label);
-      button.append(labelEl);
-      if (action.confirmLabel) {
-        armResultAction(button, labelEl, action.label, action.confirmLabel, () =>
-          action.onClick(button, labelEl),
-        );
-      } else {
-        button.addEventListener('click', () => action.onClick(button, labelEl));
-      }
-      els.lightboxActions.append(button);
+      els.lightboxActions.append(buildLightboxAction(action));
     }
     els.lightboxActions.hidden = !els.lightboxActions.childElementCount;
+
+    if (els.lightboxMobileCta) {
+      els.lightboxMobileCta.replaceChildren();
+      const primary = (detail.actions || []).find(
+        (action) => action.tone === 'primary',
+      );
+      if (primary) {
+        els.lightboxMobileCta.append(
+          buildLightboxAction(primary, 'lb-action--mobile'),
+        );
+        els.lightboxMobileCta.hidden = false;
+      } else {
+        els.lightboxMobileCta.hidden = true;
+      }
+    }
   }
 
   function openLightboxView(view) {
@@ -2155,6 +2202,10 @@
     }
     if (els.lightboxFacts) els.lightboxFacts.replaceChildren();
     if (els.lightboxActions) els.lightboxActions.replaceChildren();
+    if (els.lightboxMobileCta) {
+      els.lightboxMobileCta.replaceChildren();
+      els.lightboxMobileCta.hidden = true;
+    }
     if (els.lightboxDownload) els.lightboxDownload.hidden = false;
     lightboxView = null;
     lightboxTarget = null;
@@ -2166,6 +2217,17 @@
   }
 
   /* ---- View entry -------------------------------------------- */
+
+  function renderPrefillNotice() {
+    const note = draw.els.prefillNote;
+    if (!note) return;
+    if (!draw.prefillNotice) {
+      note.hidden = true;
+      return;
+    }
+    if (draw.els.prefillText) draw.els.prefillText.textContent = draw.prefillNotice;
+    note.hidden = false;
+  }
 
   function renderDrawView(body) {
     draw.els = {};
@@ -2182,6 +2244,7 @@
     const layout = el('div', 'draw-layout');
     layout.append(buildComposer(), buildStageShell());
     body.append(layout);
+    renderPrefillNotice();
 
     if (draw.prefill) {
       draw.prefill = false;
@@ -2207,25 +2270,67 @@
   function prefillDraw(params = {}) {
     if (!state.user) return false;
     const values = draw.values;
+    const applied = [];
+    const kept = [];
+
     if (typeof params.prompt === 'string') {
       values.prompt = params.prompt.slice(0, 2000);
+      applied.push('提示词');
+      if (params.prompt.length > 2000) {
+        kept.push('提示词超过 2000 字，已截断');
+      }
     }
-    if (DRAW_MODELS.some(([value]) => value === params.model)) {
-      values.model = params.model;
+
+    if (params.model) {
+      if (DRAW_MODELS.some(([value]) => value === params.model)) {
+        values.model = params.model;
+        applied.push('模型');
+      } else {
+        kept.push(`模型「${modelLabel(params.model)}」当前不可用`);
+      }
     }
-    if (DRAW_SIZES.some(([value]) => value === params.size)) {
-      values.size = params.size;
+
+    if (params.size) {
+      if (DRAW_SIZES.some(([value]) => value === params.size)) {
+        values.size = params.size;
+        applied.push('尺寸');
+      } else {
+        kept.push(`尺寸 ${params.size} 当前不可用`);
+      }
     }
-    if (DRAW_RESOLUTIONS.some(([value]) => value === params.resolution)) {
-      values.resolution = params.resolution;
+
+    if (params.resolution) {
+      if (DRAW_RESOLUTIONS.some(([value]) => value === params.resolution)) {
+        values.resolution = params.resolution;
+        applied.push('分辨率');
+      } else {
+        kept.push(`分辨率 ${params.resolution} 当前不可用`);
+      }
     }
-    if (DRAW_QUALITIES.some(([value]) => value === params.quality)) {
-      values.quality = params.quality;
+
+    if (params.quality) {
+      if (DRAW_QUALITIES.some(([value]) => value === params.quality)) {
+        values.quality = params.quality;
+        applied.push('质量');
+      } else {
+        kept.push(`质量 ${params.quality} 当前不可用`);
+      }
     }
-    const count = Number(params.n);
-    if (Number.isInteger(count) && count >= 1 && count <= 4) {
-      values.n = count;
+
+    if (params.n !== undefined && params.n !== null && params.n !== '') {
+      const count = Number(params.n);
+      if (Number.isInteger(count) && count >= 1 && count <= 4) {
+        values.n = count;
+        applied.push('张数');
+      } else {
+        kept.push(`张数 ${params.n} 不在 1–4 之间`);
+      }
     }
+
+    const appliedText = applied.length ? applied.join('、') : '可用参数';
+    draw.prefillNotice = kept.length
+      ? `已填入${appliedText}。${kept.join('；')}，已保留你的设置。`
+      : `已填入${appliedText}，可调整后开始生成。`;
     draw.prefill = true;
 
     closeLightbox();
@@ -2240,7 +2345,6 @@
       const composer = $('.composer');
       if (composer) composer.scrollIntoView({ block: 'start', behavior: 'smooth' });
     });
-    toast('已填好同款参数，确认后再开始生成');
     return true;
   }
 
@@ -2299,6 +2403,11 @@
     const value = Math.max(0, Number(days) || 0);
     if (value <= 0) return '今天到期';
     return `剩余 ${value} 天`;
+  }
+
+  function displaySize(size) {
+    if (!size) return '默认尺寸';
+    return String(size).replace(/^(\d+)x(\d+)$/i, '$1 × $2');
   }
 
   function collectionIcon(name) {
@@ -2380,6 +2489,31 @@
     toast('复制没有成功，已选中提示词，请手动复制。');
   }
 
+  function armArchiveDelete(button, labelEl, hintEl, run) {
+    let armed = false;
+    let timer = 0;
+    const disarm = () => {
+      armed = false;
+      button.classList.remove('is-confirm');
+      labelEl.textContent = '删除';
+      hintEl.hidden = true;
+    };
+    button.addEventListener('click', () => {
+      if (!armed) {
+        armed = true;
+        button.classList.add('is-confirm');
+        labelEl.textContent = '确认删除';
+        hintEl.hidden = false;
+        window.clearTimeout(timer);
+        timer = window.setTimeout(disarm, 4000);
+        return;
+      }
+      window.clearTimeout(timer);
+      disarm();
+      run();
+    });
+  }
+
   function buildMediaCard(item, kind, index, handlers) {
     const params = item.params || {};
     const promptText = String(item.prompt || '');
@@ -2407,12 +2541,9 @@
 
     if (kind === 'creations') {
       const days = Math.max(0, Number(item.days_left) || 0);
-      const pill = el(
-        'span',
-        `days-pill${days <= 2 ? ' is-expiring' : ''}`,
-        daysLabel(days),
-      );
-      pill.title = `作品还会保留 ${days} 天`;
+      const tone = days <= 1 ? ' is-urgent' : days <= 3 ? ' is-warning' : '';
+      const pill = el('span', `days-pill${tone}`, daysLabel(days));
+      pill.title = `作品将在 ${formatStamp(item.expires_at)} 到期`;
       mat.append(pill);
     }
 
@@ -2438,17 +2569,16 @@
         el('span', 'author-name', item.username || '成员'),
       );
       meta.append(author, el('span', 'media-when', formatWhen(item.created_at)));
-      const tags = el('div', 'media-tags');
-      tags.append(
-        el('span', 'media-tag', modelShort(item.model)),
-        el('span', 'media-tag', params.size || '默认尺寸'),
+      bodyInfo.append(
+        meta,
+        prompt,
+        el('p', 'media-dims', displaySize(params.size)),
       );
-      bodyInfo.append(meta, prompt, tags);
     } else {
       const meta = el('div', 'archive-meta');
       meta.append(
         el('span', 'archive-time', formatStamp(item.saved_at)),
-        el('span', 'media-tag', modelShort(item.model)),
+        el('span', 'media-dims', displaySize(params.size)),
       );
       const actions = el('div', 'archive-actions');
 
@@ -2469,11 +2599,18 @@
       remove.append(collectionIcon('delete'));
       const removeLabel = el('span', 'archive-act-label', '删除');
       remove.append(removeLabel);
-      armResultAction(remove, removeLabel, '删除', '确认删除', () => {
+      const removeHint = el(
+        'span',
+        'archive-confirm',
+        '再次点击「确认删除」将永久移除',
+      );
+      removeHint.hidden = true;
+      removeHint.setAttribute('role', 'status');
+      armArchiveDelete(remove, removeLabel, removeHint, () => {
         handlers.remove(remove, removeLabel);
       });
 
-      actions.append(download, remove);
+      actions.append(download, remove, removeHint);
       bodyInfo.append(meta, prompt, actions);
     }
 
@@ -2730,9 +2867,27 @@
     }
   }
 
+  async function hideGalleryPost(item, ctx, button) {
+    if (button && button.disabled) return;
+    if (button) button.disabled = true;
+    try {
+      await api(`/api/admin/gallery/${encodeURIComponent(item.id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: 'hidden' }),
+      });
+      closeLightbox();
+      ctx.removeItemLocal(item);
+      toast('已下架这条分享，可在管理页恢复');
+    } catch (error) {
+      if (button) button.disabled = false;
+      toast(collectionErrorMessage(error, '下架没有完成，请稍后再试。'));
+    }
+  }
+
   function openGalleryItem(item, ctx) {
     const params = item.params || {};
-    const owned = Boolean(state.user && item.user_id === state.user.id) || isAdmin();
+    const isOwner = Boolean(state.user && item.user_id === state.user.id);
+    const canHide = isAdmin() && !isOwner;
     const promptText = String(item.prompt || '');
     openLightboxView({
       items: [{ url: item.url, alt: promptText.slice(0, 60) || '画廊作品' }],
@@ -2748,10 +2903,10 @@
         facts: [
           ['作者', item.username || '成员'],
           ['模型', modelLabel(item.model)],
-          ['尺寸', params.size || '默认'],
+          ['尺寸', displaySize(params.size)],
           ['分辨率', params.resolution || '自动'],
           ['质量', qualityLabel(params.quality)],
-          ['张数', `${Number(params.n) || 1} 张`],
+          ['张数', `${Number(params.n) || 1}`],
           ['分享时间', formatStamp(item.created_at)],
         ],
         actions: [
@@ -2783,7 +2938,7 @@
                 `laoyuan-gallery-${String(item.id).slice(0, 8)}.png`,
               ),
           },
-          ...(owned
+          ...(isOwner
             ? [
                 {
                   label: '取消分享',
@@ -2793,7 +2948,16 @@
                   onClick: (button) => removeGalleryPost(item, ctx, button),
                 },
               ]
-            : []),
+            : canHide
+              ? [
+                  {
+                    label: '下架这条分享',
+                    icon: 'hide',
+                    confirmLabel: '确认下架',
+                    onClick: (button) => hideGalleryPost(item, ctx, button),
+                  },
+                ]
+              : []),
         ],
       }),
     });
