@@ -376,6 +376,7 @@ def test_quota_exceeded_returns_429(user_client):
   - `async submit(user_id, req, reference_uploads) -> str`：事务检查 `usage.images + n <= daily_limit`；插入 generation；`usage.images += n`；保存参考图到 `data/uploads/{user_id}/`；入队；返回 id。
   - `async _worker()`：取 id；置 running；调用 `mcp_client.generate_image`；对每张图 `save_generation_image`；置 succeeded；异常置 failed 并 `refund_quota`。
   - `refund_quota(generation_id)`：`UPDATE generations SET status='failed'... WHERE id=? AND status IN ('queued','running')`，若 rowcount=1 则 `usage.images -= n`，记录 audit_log。
+- 在 `app/db.py` 增加 `usage_day(now: int | None = None) -> str`，统一返回 UTC `YYYY-MM-DD`；配额读写与管理员 stats 的今日用量都使用它，避免本地时区错位。
 - 内置 `FakeMCP`：当环境变量 `FAKE_MCP=1` 时启用，返回 512×512 的示例 PNG bytes，仅用于本地开发和前端验收，生产默认关闭。
 - 路由：
   - `POST /api/generations`（multipart：prompt/model/size/resolution/quality/n + reference_images 文件列表）。
