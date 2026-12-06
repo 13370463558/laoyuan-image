@@ -8,6 +8,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
+from urllib.parse import quote
 
 from PIL import Image
 
@@ -176,21 +177,36 @@ def _reference_keys(data_dir: Path, value: Optional[str]) -> set:
     return {key for key in keys if key and not key.startswith("../")}
 
 
-def _load_references(db_path: Path, data_dir: Path) -> dict:
-    """Load stored IDs and referenced paths; missing/uninitialized DB means no references."""
-    references = {
+def _load_references(db_path: Path, data_dir: Path) -> tuple[dict, bool]:
+    """Load stored IDs/paths. Returns ``(references, ok)``; never deletes on ``ok=False``."""
+    references: dict = {
         "generation_ids": set(),
+        "generation_created": {},
         "saved_generation_ids": set(),
         "creation_ids": set(),
         "creation_paths": set(),
         "gallery_ids": set(),
         "gallery_paths": set(),
     }
+    db_path = Path(db_path)
+    if not db_path.is_file():
+        return references, False
     try:
-        conn = sqlite3.connect(str(db_path))
+        uri = "file:" + quote(str(db_path.resolve())) + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True)
         try:
-            for (generation_id,) in conn.execute("SELECT id FROM generations"):
+            conn.execute("PRAGMA busy_timeout=5000")
+            tables = {
+                row[0]
+                for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+            if not {"generations", "creations", "gallery_posts"} <= tables:
+                return references, False
+            for generation_id, created_at in conn.execute(
+                "SELECT id, created_at FROM generations"
+            ):
                 references["generation_ids"].add(generation_id)
+                references["generation_created"][generation_id] = created_at
             for creation_id, generation_id, file_path, thumb_path in conn.execute(
                 "SELECT id, generation_id, file_path, thumb_path FROM creations"
             ):
@@ -208,12 +224,15 @@ def _load_references(db_path: Path, data_dir: Path) -> dict:
         finally:
             conn.close()
     except sqlite3.Error:
-        pass
-    return references
+        return references, False
+    return references, True
 
 
-def _file_key(data_dir: Path, path: Path) -> str:
-    return path.resolve().relative_to(data_dir.resolve()).as_posix()
+def _file_key(data_dir: Path, path: Path) -> Optional[str]:
+    try:
+        return path.resolve().relative_to(data_dir.resolve()).as_posix()
+    except ValueError:
+        return None
 
 
 def _delete(path: Path) -> bool:
@@ -252,10 +271,11 @@ def cleanup_files(db_path: Path, data_dir: Path, now: Optional[int] = None) -> d
     data_dir = Path(data_dir).resolve()
     upload_cutoff = now - UPLOAD_TTL_SECONDS
     generation_cutoff = now - GENERATION_TTL_SECONDS
-    stats = {"uploads": 0, "generations": 0, "orphans": 0, "thumbs": 0, "dirs": 0}
-    references = _load_references(Path(db_path), data_dir)
+    stats = {"uploads": 0, "generations": 0, "orphans": 0, "thumbs": 0, "dirs": 0, "error": False}
+    references, references_ok = _load_references(Path(db_path), data_dir)
+    stats["error"] = not references_ok
 
-    # 1. Uploaded reference files older than 24 hours.
+    # 1. Uploaded reference files older than 24 hours (mtime based, spec:189).
     uploads_root = data_dir / "uploads"
     if uploads_root.is_dir():
         for path in uploads_root.rglob("*"):
@@ -263,69 +283,89 @@ def cleanup_files(db_path: Path, data_dir: Path, now: Optional[int] = None) -> d
                 if _delete(path):
                     stats["uploads"] += 1
 
-    # 2. Generation images: drop stale unsaved ones and files whose record is gone.
-    remaining_generations = set()
-    images_root = data_dir / "images"
-    if images_root.is_dir():
-        for path in images_root.rglob("*"):
-            if not path.is_file():
+    # Anything below deletes by DB ID/reference. Fail closed: if the DB could not
+    # be read, keep every retained file rather than treating it as an orphan.
+    if references_ok:
+        # 2. Generation images: drop stale unsaved ones and files whose record is gone.
+        #    Staleness uses the record's created_at (spec:187).
+        remaining_generations = set()
+        images_root = data_dir / "images"
+        if images_root.is_dir():
+            for path in images_root.rglob("*"):
+                if not path.is_file():
+                    continue
+                relative = path.relative_to(images_root)
+                generation_id = relative.parts[1] if len(relative.parts) >= 3 else None
+                orphan = generation_id not in references["generation_ids"] and (
+                    generation_id not in references["saved_generation_ids"]
+                )
+                created_at = references["generation_created"].get(generation_id)
+                stale_unsaved = (
+                    generation_id in references["generation_ids"]
+                    and generation_id not in references["saved_generation_ids"]
+                    and created_at is not None
+                    and int(created_at) < generation_cutoff
+                )
+                if orphan:
+                    if _delete(path):
+                        stats["orphans"] += 1
+                elif stale_unsaved:
+                    if _delete(path):
+                        stats["generations"] += 1
+                else:
+                    if generation_id is not None:
+                        remaining_generations.add((generation_id, relative.name))
+
+        # 3. Creation and gallery copies with no remaining row are orphans. Match by
+        #    normalized path first, then by stored ID so odd path formats are safe.
+        for root_name, path_keys, id_key in (
+            ("creations", references["creation_paths"], "creation_ids"),
+            ("gallery", references["gallery_paths"], "gallery_ids"),
+        ):
+            root = data_dir / root_name
+            if not root.is_dir():
                 continue
-            relative = path.relative_to(images_root)
-            generation_id = relative.parts[1] if len(relative.parts) >= 3 else None
-            orphan = generation_id not in references["generation_ids"] and (
-                generation_id not in references["saved_generation_ids"]
-            )
-            stale_unsaved = (
-                generation_id in references["generation_ids"]
-                and generation_id not in references["saved_generation_ids"]
-                and int(path.stat().st_mtime) < generation_cutoff
-            )
-            if orphan:
+            for path in root.rglob("*"):
+                if not path.is_file():
+                    continue
+                key = _file_key(data_dir, path)
+                if key is None:
+                    continue
+                if key in path_keys:
+                    continue
+                if path.stem in references[id_key]:
+                    continue
                 if _delete(path):
                     stats["orphans"] += 1
-            elif stale_unsaved:
-                if _delete(path):
-                    stats["generations"] += 1
-            else:
-                if generation_id is not None:
-                    remaining_generations.add((generation_id, relative.name))
 
-    # 3. Creation and gallery copies with no remaining DB record are orphans.
-    for root_name, path_keys in (
-        ("creations", references["creation_paths"]),
-        ("gallery", references["gallery_paths"]),
-    ):
-        root = data_dir / root_name
-        if not root.is_dir():
-            continue
-        for path in root.rglob("*"):
-            if path.is_file() and _file_key(data_dir, path) not in path_keys:
-                if _delete(path):
-                    stats["orphans"] += 1
-
-    # 4. Thumbnails: referenced creations/gallery thumbs stay; a generation thumb
-    #    only survives while its original image survives.
-    thumbs_root = data_dir / "thumbs"
-    if thumbs_root.is_dir():
-        for path in thumbs_root.rglob("*"):
-            if not path.is_file():
-                continue
-            key = _file_key(data_dir, path)
-            if key in references["creation_paths"] or key in references["gallery_paths"]:
-                continue
-            name = path.name
-            if name.startswith("creation_"):
-                creation_id = name[len("creation_"):].rsplit(".", 1)[0]
-                orphan = creation_id not in references["creation_ids"]
-            elif name.startswith("gallery_"):
-                post_id = name[len("gallery_"):].rsplit(".", 1)[0]
-                orphan = post_id not in references["gallery_ids"]
-            else:
-                stem = name.rsplit(".", 1)[0]
-                generation_id, _, index = stem.rpartition("_")
-                orphan = not generation_id or (generation_id, f"{index}.png") not in remaining_generations
-            if orphan and _delete(path):
-                stats["thumbs"] += 1
+        # 4. Thumbnails: referenced creations/gallery thumbs stay; a generation thumb
+        #    only survives while its original image survives.
+        thumbs_root = data_dir / "thumbs"
+        if thumbs_root.is_dir():
+            for path in thumbs_root.rglob("*"):
+                if not path.is_file():
+                    continue
+                key = _file_key(data_dir, path)
+                if key is None:
+                    continue
+                if key in references["creation_paths"] or key in references["gallery_paths"]:
+                    continue
+                name = path.name
+                if name.startswith("creation_"):
+                    creation_id = name[len("creation_"):].rsplit(".", 1)[0]
+                    orphan = creation_id not in references["creation_ids"]
+                elif name.startswith("gallery_"):
+                    post_id = name[len("gallery_"):].rsplit(".", 1)[0]
+                    orphan = post_id not in references["gallery_ids"]
+                else:
+                    stem = name.rsplit(".", 1)[0]
+                    generation_id, _, index = stem.rpartition("_")
+                    orphan = (
+                        not generation_id
+                        or (generation_id, f"{index}.png") not in remaining_generations
+                    )
+                if orphan and _delete(path):
+                    stats["thumbs"] += 1
 
     # 5. Tidy up directories left empty by the deletions above.
     stats["dirs"] = _remove_empty_dirs(data_dir)
