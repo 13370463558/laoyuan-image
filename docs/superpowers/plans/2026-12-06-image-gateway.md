@@ -544,6 +544,7 @@ def test_mutating_api_requires_csrf(user_client):
 - [ ] **步骤 3：实现安全加固**
 
 - `app/main.py` 添加中间件：统一安全响应头；`/api/*` 未登录返回 401 JSON；404/500 JSON。
+- 全局强制改密 gate：已登录用户 `must_change_password=1` 时，只允许访问 `/api/auth/me`、`/api/auth/logout`、`/api/auth/change-password`，其他 API 返回 403 `password_change_required`。
 - 所有写操作校验 CSRF（登录除外）；所有上传校验文件名与 MIME。
 - 媒体路由检查 owner/admin；画廊媒体只要求登录。
 - `GET /healthz` 返回 MCP 连通性（尝试 `initialize`，缓存 30 秒）。
