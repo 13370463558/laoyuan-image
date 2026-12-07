@@ -27,6 +27,48 @@ curl http://127.0.0.1:7866/healthz
 
 `mcp` 字段表示上游 MCP 端点是否响应 `initialize`，探测结果缓存 30 秒。
 
+## 生产部署（systemd + nginx + HTTPS）
+
+部署文件在 `deploy/`：
+
+- `deploy/laoyuan-image.service`：systemd 服务，服务名 `laoyuan-image`，以 `ubuntu` 用户运行，监听 `127.0.0.1:7866`。
+- `deploy/nginx.conf`：nginx 站点，`server_name image.example.com`，反代到 `127.0.0.1:7866`，`client_max_body_size 20m`。
+- `deploy/deploy.sh`：幂等部署脚本，覆盖 venv、systemd、DNS 检查、nginx、certbot 与健康检查。
+
+以下步骤会修改系统状态，**执行前必须获得用户明确批准**：
+
+```bash
+cd /opt/laoyuan-image
+
+# 1. 依赖
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+
+# 2. systemd（服务名 laoyuan-image）
+sudo cp deploy/laoyuan-image.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now laoyuan-image
+
+# 3. nginx（需先有 DNS A 记录：image.example.com -> YOUR_SERVER_IP）
+sudo cp deploy/nginx.conf /etc/nginx/sites-available/image
+sudo ln -sfn /etc/nginx/sites-available/image /etc/nginx/sites-enabled/image
+sudo nginx -t && sudo systemctl reload nginx
+
+# 4. 证书
+sudo certbot --nginx -d image.example.com
+```
+
+也可以直接执行 `bash deploy/deploy.sh`（幂等，仍需批准；`SKIP_CERTBOT=1` 可跳过证书步骤，`DNS_ONLY_CHECK=1` 只检查 DNS）。
+
+验证：
+
+```bash
+curl -s https://image.example.com/healthz
+# {"status":"ok","mcp":"ok"} 或 {"status":"ok","mcp":"disconnected"}
+```
+
+管理员初始凭据在 `data/admin-credentials.txt`（权限 `0600`），首次登录后必须改密。数据备份与恢复见下文「备份与恢复」。
+
 ## 环境变量
 
 本服务没有必需的密钥类环境变量，敏感配置通过文件引用：
