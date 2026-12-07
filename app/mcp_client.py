@@ -14,6 +14,7 @@ POLL_TIMEOUT = 300.0
 _URL_RE = re.compile(r'https?://[^\s"\'<>]+')
 _JOB_ID_RE = re.compile(r'generation_result with id\s+"([^"]+)"')
 _GENERIC_ID_RE = re.compile(r'\bid\s+"([^"]+)"')
+_PENDING_RE = re.compile(r"\bpending\b", re.IGNORECASE)
 
 
 class MCPError(Exception):
@@ -217,7 +218,12 @@ class MCPClient:
             if not isinstance(item, dict) or item.get("type") != "text":
                 continue
             text = item.get("text") or ""
-            match = _JOB_ID_RE.search(text) or _GENERIC_ID_RE.search(text)
+            match = _JOB_ID_RE.search(text)
+            if not match and _PENDING_RE.search(text):
+                # Generic ``id "..."`` only when the text explicitly says the
+                # job is still pending; otherwise arbitrary ids from payloads
+                # would be mistaken for job ids.
+                match = _GENERIC_ID_RE.search(text)
             if match:
                 return match.group(1)
         return None

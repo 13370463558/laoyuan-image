@@ -4,13 +4,14 @@ import json
 import os
 import re
 import secrets
+import shutil
 import sqlite3
 import string
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from app import db
+from app import db, storage
 from app.auth import hash_password
 
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_\u4e00-\u9fff]{3,32}$")
@@ -275,31 +276,45 @@ def _collect_user_files(db_path, user_id: str) -> list[str]:
         (user_id,),
     ):
         paths.extend([file_path, thumb_path])
-    for (result_files,) in db.query(
+    for generation_id, result_files in db.query(
         db_path,
-        "SELECT result_files FROM generations WHERE user_id = ?",
+        "SELECT id, result_files FROM generations WHERE user_id = ?",
         (user_id,),
     ):
-        paths.extend(_result_paths(result_files))
+        files = _result_paths(result_files)
+        paths.extend(files)
+        for index in range(len(files)):
+            paths.append(f"thumbs/{generation_id}_{index}.webp")
     return paths
 
 
 def _delete_files(paths: list[str], data_dir) -> None:
+    """Delete stored files, resolving relative paths against ``data_dir``."""
+    from app.creations import _resolve_stored
+
     base = Path(data_dir).resolve()
     for raw in paths:
         if not raw:
             continue
-        try:
-            target = Path(raw).resolve()
-        except (OSError, RuntimeError, TypeError):
-            continue
-        if not target.is_relative_to(base):
+        target = _resolve_stored(base, raw)
+        if target is None or target == base:
             continue
         try:
             if target.is_file():
                 target.unlink()
         except OSError:
             continue
+
+
+def _delete_user_dirs(data_dir, user_id: str) -> None:
+    """Remove per-user upload and generation directories."""
+    base = Path(data_dir).resolve()
+    for root in ("uploads", "images"):
+        try:
+            target = storage.safe_join(base, root, str(user_id))
+        except ValueError:
+            continue
+        shutil.rmtree(target, ignore_errors=True)
 
 
 def delete_user(db_path, user_id: str, data_dir=None) -> None:
@@ -321,6 +336,7 @@ def delete_user(db_path, user_id: str, data_dir=None) -> None:
 
     if data_dir is not None:
         _delete_files(_collect_user_files(db_path, user_id), data_dir)
+        _delete_user_dirs(data_dir, user_id)
 
     db.execute(db_path, "DELETE FROM sessions WHERE user_id = ?", (user_id,))
     db.execute(db_path, "DELETE FROM creations WHERE user_id = ?", (user_id,))

@@ -243,6 +243,44 @@ async def test_pending_text_url_does_not_beat_job_id(monkeypatch, sample_png_byt
     await client.aclose()
 
 
+async def test_generic_id_without_pending_is_not_a_job(
+    monkeypatch, sample_png_bytes
+):
+    monkeypatch.setattr("app.mcp_client.POLL_INTERVAL", 0)
+    result = _image_result(sample_png_bytes)
+    result["content"].insert(0, {"type": "text", "text": 'request id "abc-123" done'})
+    server = StubServer([result])
+    client = _client(server)
+
+    images = await client.generate_image("a frog")
+
+    assert images == [sample_png_bytes]
+    tool_calls = [payload for _, payload in server.requests if payload["method"] == "tools/call"]
+    assert [call["params"]["name"] for call in tool_calls] == ["generate_image"]
+    await client.aclose()
+
+
+async def test_generic_id_with_pending_is_polled(monkeypatch, sample_png_bytes):
+    monkeypatch.setattr("app.mcp_client.POLL_INTERVAL", 0)
+    server = StubServer(
+        [
+            {
+                "content": [{"type": "text", "text": 'pending, id "job-5"'}],
+                "isError": False,
+            },
+            _image_result(sample_png_bytes),
+        ]
+    )
+    client = _client(server)
+
+    images = await client.generate_image("a toad")
+
+    assert images == [sample_png_bytes]
+    tool_calls = [payload for _, payload in server.requests if payload["method"] == "tools/call"]
+    assert tool_calls[1]["params"]["arguments"] == {"id": "job-5"}
+    await client.aclose()
+
+
 async def test_poll_timing_constants():
     import app.mcp_client as mcp_module
 

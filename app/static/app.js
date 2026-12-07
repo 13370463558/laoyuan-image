@@ -2018,9 +2018,19 @@
 
   /* ---- Downloads + lightbox ---------------------------------- */
 
+  function promptSlug(value, maxLength = 24) {
+    const cleaned = String(value || '')
+      .replace(/[\u0000-\u001f<>:"/\\|?*]/g, ' ')
+      .replace(/\s+/g, '-')
+      .replace(/^[.\-]+|[.\-]+$/g, '');
+    return Array.from(cleaned).slice(0, maxLength).join('');
+  }
+
   function downloadFilename(generation, index) {
+    const slug = promptSlug(generation.prompt);
     const shortId = String(generation.id || 'image').slice(0, 8);
-    return `laoyuan-${shortId}-${pad2(index + 1)}.png`;
+    const base = slug ? `laoyuan-${slug}` : `laoyuan-${shortId}`;
+    return `${base}-${pad2(index + 1)}.png`;
   }
 
   async function downloadUrl(url, filename, toastMessage) {

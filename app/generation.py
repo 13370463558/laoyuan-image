@@ -479,6 +479,18 @@ class GenerationService:
         "error, result_files, created_at, started_at, finished_at"
     )
 
+    @staticmethod
+    def _encode_cursor(created_at, rowid) -> str:
+        return f"{int(created_at)}:{int(rowid)}"
+
+    @staticmethod
+    def _decode_cursor(cursor) -> tuple[int, int]:
+        try:
+            created_text, rowid_text = str(cursor).split(":", 1)
+            return int(created_text), int(rowid_text)
+        except (TypeError, ValueError):
+            raise ValueError("invalid cursor") from None
+
     def get_generation(self, generation_id):
         rows = db.query(
             self.db_path,
@@ -487,16 +499,35 @@ class GenerationService:
         )
         return self._row_to_dict(rows[0]) if rows else None
 
-    def list_generations(self, user_id, limit=20, before=None):
+    def list_generations(self, user_id, limit=20, before=None, cursor=None):
+        """Return ``(items, next_cursor)`` using keyset pagination.
+
+        ``next_cursor`` is an opaque ``created_at:rowid`` token so generations
+        created in the same second are never skipped when the client pages.
+        """
         limit = max(1, min(int(limit), 100))
-        sql = f"SELECT {self._COLUMNS} FROM generations WHERE user_id = ?"
+        sql = f"SELECT rowid, {self._COLUMNS} FROM generations WHERE user_id = ?"
         params = [user_id]
-        if before is not None:
+        if cursor:
+            created_at, rowid = self._decode_cursor(cursor)
+            sql += " AND (created_at < ? OR (created_at = ? AND rowid < ?))"
+            params.extend([created_at, created_at, rowid])
+        elif before is not None:
             sql += " AND created_at < ?"
             params.append(int(before))
-        sql += " ORDER BY created_at DESC LIMIT ?"
+        sql += " ORDER BY created_at DESC, rowid DESC LIMIT ?"
         params.append(limit)
-        return [self._row_to_dict(row) for row in db.query(self.db_path, sql, params)]
+        rows = db.query(self.db_path, sql, params)
+        items = []
+        next_cursor = None
+        for row in rows:
+            rowid = row[0]
+            item = self._row_to_dict(row[1:])
+            items.append(item)
+            next_cursor = self._encode_cursor(item["created_at"], rowid)
+        if len(rows) < limit:
+            next_cursor = None
+        return items, next_cursor
 
     def _result_files(self, generation_id):
         rows = db.query(
@@ -669,9 +700,16 @@ def list_generations(
     request: Request,
     limit: int = 20,
     before: int | None = None,
+    cursor: str | None = None,
     user: dict = Depends(auth.get_current_user),
 ):
-    return {"items": _service(request).list_generations(user["id"], limit, before)}
+    try:
+        items, next_cursor = _service(request).list_generations(
+            user["id"], limit, before, cursor
+        )
+    except ValueError:
+        raise HTTPException(status_code=400, detail="invalid cursor")
+    return {"items": items, "next_cursor": next_cursor}
 
 
 @api_router.get("/quota")

@@ -268,6 +268,16 @@ def test_delete_user_soft_deletes_and_purges_personal_data(
     generation_file = generation_dir / "0.png"
     generation_file.write_bytes(b"generation")
 
+    thumbs_dir = data_dir / "thumbs"
+    thumbs_dir.mkdir(parents=True, exist_ok=True)
+    generation_thumb = thumbs_dir / "g1_0.webp"
+    generation_thumb.write_bytes(b"gen-thumb")
+
+    uploads_dir = data_dir / "uploads" / uid / "g1"
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    reference_file = uploads_dir / "ref.png"
+    reference_file.write_bytes(b"reference")
+
     gallery_file = data_dir / "gallery" / "post1.png"
     gallery_file.parent.mkdir(parents=True, exist_ok=True)
     gallery_file.write_bytes(b"gallery")
@@ -280,8 +290,8 @@ def test_delete_user_soft_deletes_and_purges_personal_data(
         (
             "c1",
             uid,
-            str(creation_file),
-            str(creation_thumb),
+            "creations/c1.png",
+            "creations/c1.webp",
             "p",
             now,
             now + 3600,
@@ -298,7 +308,7 @@ def test_delete_user_soft_deletes_and_purges_personal_data(
             "m",
             1,
             "done",
-            json.dumps([str(generation_file)]),
+            json.dumps([f"images/{uid}/g1/0.png"]),
             now,
         ),
     )
@@ -323,6 +333,10 @@ def test_delete_user_soft_deletes_and_purges_personal_data(
     assert not creation_file.exists()
     assert not creation_thumb.exists()
     assert not generation_file.exists()
+    assert not generation_thumb.exists()
+    # Per-user upload/generation directories are purged as a whole.
+    assert not (data_dir / "uploads" / uid).exists()
+    assert not (data_dir / "images" / uid).exists()
     assert gallery_file.exists()
 
     assert db.query(
@@ -346,6 +360,24 @@ def test_admin_stats_returns_summary(admin_client):
     assert body["running"] == 0
     assert "storage_bytes" in body
     assert "today_images" in body
+
+
+def test_admin_stats_counts_all_storage_roots(admin_client, data_dir):
+    expected = 0
+    for root, name, size in (
+        ("creations", "a.png", 10),
+        ("gallery", "g.png", 20),
+        ("thumbs", "t.webp", 30),
+        ("images", "u/g/0.png", 40),
+        ("uploads", "u/g/ref.png", 50),
+    ):
+        path = data_dir / root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x" * size)
+        expected += size
+
+    body = admin_client.get("/api/admin/stats").json()
+    assert body["storage_bytes"] == expected
 
 
 def test_list_users_includes_today_usage(admin_client, db_path):

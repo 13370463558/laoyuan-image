@@ -1,6 +1,5 @@
 """Admin API: user management, statistics and gallery moderation."""
 
-import os
 import secrets
 import time
 from pathlib import Path
@@ -8,7 +7,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from app import auth, db, gallery, users
+from app import auth, db, gallery, storage, users
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 
@@ -146,11 +145,17 @@ def stats(request: Request, admin: dict = Depends(auth.require_admin)):
     )
 
     storage_bytes = 0
-    for (file_path,) in db.query(db_path, "SELECT file_path FROM creations"):
-        try:
-            storage_bytes += os.path.getsize(file_path)
-        except OSError:
+    data_dir = Path(db_path).parent
+    for root_name in storage._STORAGE_ROOTS:
+        root = data_dir / root_name
+        if not root.is_dir():
             continue
+        for path in root.rglob("*"):
+            try:
+                if path.is_file():
+                    storage_bytes += path.stat().st_size
+            except OSError:
+                continue
 
     counts = {"queued": 0, "running": 0}
     for status, count in db.query(

@@ -460,6 +460,34 @@ def test_list_generations_scoped_to_user(fake_client):
     assert client.get("/api/generations").json()["items"] == []
 
 
+def test_list_generations_cursor_keeps_same_second_rows(fake_client):
+    client, db_path, _fake = fake_client
+    from app import db
+
+    stamp = int(time.time())
+    for index in range(3):
+        db.execute(
+            db_path,
+            "INSERT INTO generations (id, user_id, prompt, model, n, status, "
+            "created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (f"g-{index}", "u-carol", "p", MODEL, 1, "succeeded", stamp),
+        )
+
+    first = client.get("/api/generations", params={"limit": 2}).json()
+    assert [item["id"] for item in first["items"]] == ["g-2", "g-1"]
+    assert first["next_cursor"]
+
+    second = client.get(
+        "/api/generations",
+        params={"limit": 2, "cursor": first["next_cursor"]},
+    ).json()
+    assert [item["id"] for item in second["items"]] == ["g-0"]
+    assert second["next_cursor"] is None
+
+    bad = client.get("/api/generations", params={"cursor": "bogus"})
+    assert bad.status_code == 400
+
+
 def test_admin_can_view_other_users_generation(fake_client):
     client, db_path, _fake = fake_client
     generation_id = _submit(client)
