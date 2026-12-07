@@ -3188,6 +3188,13 @@
     return button;
   }
 
+  function adminTip(button, text) {
+    const wrap = el('span', 'admin-btn-tip');
+    wrap.title = text;
+    wrap.append(button);
+    return wrap;
+  }
+
   function adminIconButton(label, icon, onClick) {
     const button = el('button', 'admin-btn admin-btn--icon');
     button.type = 'button';
@@ -3399,7 +3406,12 @@
   }
 
   function buildAdminStatCard(spec, index) {
-    const card = el('article', `admin-stat${spec.tone ? ` admin-stat--${spec.tone}` : ''}`);
+    const card = el(
+      'article',
+      `admin-stat${spec.className ? ` ${spec.className}` : ''}${
+        spec.tone ? ` admin-stat--${spec.tone}` : ''
+      }`,
+    );
     card.style.setProperty('--i', String(index));
     card.append(el('p', 'admin-stat-kicker', spec.kicker));
     if (spec.split) {
@@ -3454,6 +3466,13 @@
     const failed = Number(stats.failed) || 0;
     const queued = Number(stats.queued) || 0;
     const running = Number(stats.running) || 0;
+    const selfUser = ctx.users.find(
+      (entry) => state.user && entry.id === state.user.id,
+    );
+    const selfLimitRaw = selfUser
+      ? Number(selfUser.daily_image_limit)
+      : Number(state.user && state.user.daily_image_limit);
+    const selfUsed = selfUser ? Math.max(0, Number(selfUser.used_today) || 0) : 0;
     const cards = [
       {
         kicker: 'ACCOUNTS',
@@ -3471,7 +3490,7 @@
         kicker: 'STORAGE',
         value: formatBytes(stats.storage_bytes),
         suffix: '',
-        sub: '创作与画廊文件占用',
+        sub: '创作文件占用',
       },
       {
         kicker: 'FAILED JOBS',
@@ -3488,6 +3507,14 @@
         ],
         tone: queued + running > 0 ? 'active' : '',
         sub: queued + running > 0 ? '生成队列正在工作' : '队列空闲',
+        className: 'admin-stat--pipeline',
+      },
+      {
+        kicker: 'MY DAILY QUOTA',
+        value: Number.isFinite(selfLimitRaw) ? selfLimitRaw : '—',
+        suffix: '张 / 天',
+        sub: `今日已用 ${selfUsed} 张`,
+        className: 'admin-stat--quota',
       },
     ];
 
@@ -3614,7 +3641,7 @@
     );
     if (self) {
       statusToggle.disabled = true;
-      statusToggle.title = '不能停用当前登录账号';
+      statusToggle.title = '不能对自己执行停用';
     }
     const remove = adminButton('删除', {
       icon: 'trash',
@@ -3624,9 +3651,12 @@
     });
     if (self) {
       remove.disabled = true;
-      remove.title = '不能删除当前登录账号';
+      remove.title = '不能对自己执行删除';
     }
-    actions.append(statusToggle, remove);
+    actions.append(
+      self ? adminTip(statusToggle, '不能对自己执行停用') : statusToggle,
+      self ? adminTip(remove, '不能对自己执行删除') : remove,
+    );
     actionsCell.append(actions);
 
     row.append(userCell, roleCell, statusCell, usageCell, limitCell, loginCell, actionsCell);
