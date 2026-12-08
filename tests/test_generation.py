@@ -7,6 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
+from app.generation import GenerationRequest, validate_request
 from app.mcp_client import MCPError
 
 PASSWORD = "correct horse battery"
@@ -46,6 +47,20 @@ def _insert_user(
             None,
         ),
     )
+
+
+def test_prompt_allows_3000_characters_and_rejects_3001():
+    validate_request(
+        GenerationRequest(prompt="x" * 3000, model=MODEL, n=1),
+        allowed_models=[MODEL],
+        max_references=4,
+    )
+    with pytest.raises(ValueError, match="1-3000"):
+        validate_request(
+            GenerationRequest(prompt="x" * 3001, model=MODEL, n=1),
+            allowed_models=[MODEL],
+            max_references=4,
+        )
 
 
 def _usage(db_path, user_id):

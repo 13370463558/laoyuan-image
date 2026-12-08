@@ -35,7 +35,7 @@ RESOLUTIONS = frozenset({"1K", "2K", "4K", "auto"})
 QUALITIES = frozenset({"low", "medium", "high", "xhigh", "max", "auto"})
 ASPECT_RATIOS = frozenset({"1:1", "3:2", "2:3", "16:9", "9:16", "4:3", "3:4"})
 SIZE_RE = re.compile(r"^\d{2,5}x\d{2,5}$")
-PROMPT_MAX = 2000
+PROMPT_MAX = 3000
 N_MIN, N_MAX = 1, 4
 REFERENCE_MAX_SIDE = 2048
 REFERENCE_MAX_BYTES = 4 * 1024 * 1024
@@ -76,7 +76,7 @@ def validate_request(req, allowed_models=None, max_references=4):
     allowed = tuple(allowed_models or ALLOWED_MODELS)
     prompt = str(req.prompt or "").strip()
     if not 1 <= len(prompt) <= PROMPT_MAX:
-        raise ValueError("prompt must be 1-2000 characters")
+        raise ValueError("prompt must be 1-3000 characters")
 
     model = str(req.model or "").strip()
     if model not in allowed:

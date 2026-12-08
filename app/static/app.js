@@ -694,7 +694,7 @@
 
   const DRAW_ERRORS = {
     'daily quota exceeded': '今日额度已经用完。',
-    'prompt must be 1-2000 characters': '提示词需要 1–2000 个字。',
+    'prompt must be 1-3000 characters': '提示词需要 1–3000 个字。',
     'model not allowed': '这个模型暂时不可用。',
     'n must be between 1 and 4': '张数需要在 1–4 之间。',
     'invalid size': '画面尺寸不正确，请重新选择。',
@@ -919,7 +919,7 @@
     if (ui.prompt) ui.prompt.value = '';
     if (ui.promptClear) ui.promptClear.disabled = true;
     if (ui.counter) {
-      ui.counter.textContent = '0 / 2000';
+      ui.counter.textContent = '0 / 3000';
       ui.counter.classList.remove('is-warn');
     }
     if (ui.refSlots) {
@@ -985,19 +985,25 @@
     const remaining = draw.quota ? Number(draw.quota.remaining_today) : null;
     const insufficient = remaining !== null && remaining < n;
     const noModel = !catalogHasModel(draw.values.model);
-    const blocked = draw.submitting || active || insufficient || noModel;
+    const blocked = draw.submitting || (!active && (insufficient || noModel));
 
     ui.submit.disabled = blocked;
+    ui.submit.classList.toggle('is-cancel', active && !draw.submitting);
     ui.submit.classList.toggle(
       'is-blocked',
-      (insufficient || noModel) && !draw.submitting && !active,
+      !active && (insufficient || noModel) && !draw.submitting,
     );
+    ui.submit.classList.toggle('is-busy', draw.submitting);
+    if (ui.submitIcon) {
+      ui.submitIcon.innerHTML =
+        active && !draw.submitting ? DRAW_ICONS.stop : DRAW_ICONS.spark;
+    }
     if (draw.submitting) {
       ui.submitLabel.textContent = '正在提交';
       ui.submitMeta.textContent = '把参数交给工作室';
     } else if (active) {
-      ui.submitLabel.textContent = '生成中…';
-      ui.submitMeta.textContent = '完成前无法提交新任务';
+      ui.submitLabel.textContent = '取消生成';
+      ui.submitMeta.textContent = '停止本次任务并退回额度';
     } else if (noModel) {
       ui.submitLabel.textContent = '暂无可用模型';
       ui.submitMeta.textContent =
@@ -1011,7 +1017,7 @@
       ui.submitLabel.textContent = '开始生成';
       ui.submitMeta.textContent = `预计消耗 ${n} 张额度`;
     }
-    if (draw.submitting || active) ui.submit.setAttribute('aria-busy', 'true');
+    if (draw.submitting) ui.submit.setAttribute('aria-busy', 'true');
     else ui.submit.removeAttribute('aria-busy');
   }
 
@@ -1084,7 +1090,7 @@
     /* Prompt */
     const promptField = el('div', 'field prompt-field');
     const promptHead = el('div', 'prompt-head');
-    const counter = el('span', 'label-hint char-count', '0 / 2000');
+    const counter = el('span', 'label-hint char-count', '0 / 3000');
     counter.setAttribute('aria-hidden', 'true');
     const clearPrompt = el('button', 'prompt-clear');
     clearPrompt.type = 'button';
@@ -1102,7 +1108,7 @@
     prompt.id = 'drawPrompt';
     prompt.name = 'prompt';
     prompt.rows = 5;
-    prompt.maxLength = 2000;
+    prompt.maxLength = 3000;
     prompt.spellcheck = false;
     prompt.placeholder = '例如：黄昏时的海边小站，暖色灯光，潮湿站台，胶片颗粒。';
     prompt.value = draw.values.prompt;
@@ -1112,8 +1118,8 @@
     function syncPrompt() {
       draw.values.prompt = prompt.value;
       const used = prompt.value.length;
-      counter.textContent = `${used} / 2000`;
-      counter.classList.toggle('is-warn', used > 1900);
+      counter.textContent = `${used} / 3000`;
+      counter.classList.toggle('is-warn', used > 2900);
       clearPrompt.disabled = used === 0;
     }
 
@@ -1231,7 +1237,8 @@
     const submitLabel = el('span', 'btn-label', '开始生成');
     const submitMeta = el('span', 'btn-meta', '预计消耗 1 张额度');
     submitText.append(submitLabel, submitMeta);
-    submit.append(submitText, drawIcon('spark'));
+    const submitIcon = drawIcon('spark');
+    submit.append(submitText, submitIcon);
     foot.append(submit);
 
     const error = el('div', 'form-error draw-error');
@@ -1249,6 +1256,7 @@
     draw.els.submit = submit;
     draw.els.submitLabel = submitLabel;
     draw.els.submitMeta = submitMeta;
+    draw.els.submitIcon = submitIcon;
     draw.els.error = error;
     draw.els.quotaCount = qCountValue;
     draw.els.quotaUnit = qUnit;
@@ -1613,15 +1621,7 @@
       const side = el('div', 'task-head-side');
       const time = el('span', 'task-time', elapsedText(generation));
       time.dataset.elapsed = '';
-      const cancel = el('button', 'task-cancel');
-      cancel.type = 'button';
-      cancel.title = '停止这次生成，预扣的额度会退回';
-      const cancelLabel = el('span', 'task-cancel-label', '取消生成');
-      cancel.append(drawIcon('stop'), cancelLabel);
-      cancel.addEventListener('click', () =>
-        cancelGeneration(generation.id, cancel, cancelLabel),
-      );
-      side.append(time, cancel);
+      side.append(time);
       head.append(side);
     } else {
       head.append(
@@ -2027,6 +2027,11 @@
 
   async function handleDrawSubmit(event) {
     event.preventDefault();
+    const active = Boolean(draw.current && isActiveStatus(draw.current.status));
+    if (active && !draw.submitting) {
+      cancelGeneration(draw.current.id, draw.els.submit, draw.els.submitLabel);
+      return;
+    }
     if (!draw.els.submit || draw.els.submit.disabled) return;
 
     clearDrawError();
@@ -2644,10 +2649,10 @@
     const kept = [];
 
     if (typeof params.prompt === 'string') {
-      values.prompt = params.prompt.slice(0, 2000);
+      values.prompt = params.prompt.slice(0, 3000);
       applied.push('提示词');
-      if (params.prompt.length > 2000) {
-        kept.push('提示词超过 2000 字，已截断');
+      if (params.prompt.length > 3000) {
+        kept.push('提示词超过 3000 字，已截断');
       }
     }
 
@@ -2939,23 +2944,10 @@
         el('span', 'author-name', item.username || '成员'),
       );
       meta.append(author, el('span', 'media-when', formatWhen(item.created_at)));
-      const galleryActions = el('div', 'media-actions');
-      const reference = el('button', 'media-ref');
-      reference.type = 'button';
-      reference.title = '把这张图加进画图页的参考图';
-      reference.append(
-        collectionIcon('reference'),
-        el('span', 'media-ref-label', '用作参考'),
-      );
-      reference.addEventListener('click', () =>
-        useImageAsReference(item.url, item.id, reference),
-      );
-      galleryActions.append(reference);
       bodyInfo.append(
         meta,
         prompt,
         el('p', 'media-dims', displaySize(params.size)),
-        galleryActions,
       );
     } else {
       const meta = el('div', 'archive-meta');
