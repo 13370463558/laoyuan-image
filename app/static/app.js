@@ -65,6 +65,11 @@
   const state = {
     user: null,
     route: null,
+    /* Model catalog shared by the draw page and the admin panel. */
+    models: [], // [{ id, label }]
+    modelLabels: new Map(), // id -> label
+    modelState: 'idle', // 'idle' | 'loading' | 'ready' | 'error'
+    defaultModel: '',
   };
 
   /* ----------------------------------------------------------
@@ -567,12 +572,82 @@
   const DRAW_MAX_UPLOAD = 10 * 1024 * 1024;
   const DRAW_LAST_KEY = 'ly.draw.lastGeneration';
 
-  const DRAW_MODELS = [
-    ['workbuddy-ai/hy-image-3.5', '混元图像 3.5'],
-    ['workbuddy/hunyuan-image-alpha', '混元图像 Alpha'],
-    ['hhj/agnes-image-2.5-flash', 'Agnes 2.5 Flash'],
-    ['qwen/qwen-image-3.0', 'Qwen 图像 3.0'],
-  ];
+  /* ---- Model catalog ----------------------------------------- */
+
+  function catalogHasModel(model) {
+    return Boolean(model) && state.models.some((item) => item.id === model);
+  }
+
+  function catalogDefaultModel() {
+    if (state.defaultModel && catalogHasModel(state.defaultModel)) {
+      return state.defaultModel;
+    }
+    return state.models.length ? state.models[0].id : '';
+  }
+
+  function catalogSelectOptions() {
+    return state.models.map((item) => [item.id, item.label]);
+  }
+
+  function refreshDrawModelControl() {
+    const select = draw.els.modelSelect;
+    if (!select) return;
+    select.textContent = '';
+    if (!state.models.length) {
+      const option = el('option', null, '暂无可用模型');
+      option.value = '';
+      option.disabled = true;
+      option.selected = true;
+      select.append(option);
+      select.disabled = true;
+      draw.values.model = '';
+      updateSubmitAvailability();
+      return;
+    }
+    select.disabled = false;
+    for (const [value, label] of catalogSelectOptions()) {
+      const option = el('option', null, label);
+      option.value = value;
+      select.append(option);
+    }
+    if (!catalogHasModel(draw.values.model)) {
+      draw.values.model = catalogDefaultModel();
+    }
+    select.value = draw.values.model;
+    updateSubmitAvailability();
+  }
+
+  async function loadModelsCatalog() {
+    state.modelState = 'loading';
+    try {
+      const payload = await api('/api/models');
+      const list = Array.isArray(payload && payload.models) ? payload.models : [];
+      const models = [];
+      const labels = new Map();
+      for (const item of list) {
+        if (!item || !item.id) continue;
+        const id = String(item.id);
+        if (labels.has(id)) continue;
+        const label = String(item.label || id);
+        models.push({ id, label });
+        labels.set(id, label);
+      }
+      state.models = models;
+      state.modelLabels = labels;
+      state.defaultModel =
+        payload && payload.default_model ? String(payload.default_model) : '';
+      state.modelState = 'ready';
+    } catch (error) {
+      state.modelState = 'error';
+      refreshDrawModelControl();
+      throw error;
+    }
+    if (!catalogHasModel(draw.values.model)) {
+      draw.values.model = catalogDefaultModel();
+    }
+    refreshDrawModelControl();
+    return state.models;
+  }
 
   const DRAW_SIZES = [
     ['1024x1024', '1024 × 1024 方图'],
@@ -649,7 +724,7 @@
   const draw = {
     values: {
       prompt: '',
-      model: DRAW_MODELS[0][0],
+      model: '',
       size: DRAW_SIZES[0][0],
       resolution: 'auto',
       quality: 'auto',
@@ -684,8 +759,10 @@
   }
 
   function modelLabel(model) {
-    const found = DRAW_MODELS.find((item) => item[0] === model);
-    return found ? found[1] : model || '默认模型';
+    if (!model) {
+      return state.models.length ? '默认模型' : '暂无可用模型';
+    }
+    return state.modelLabels.get(model) || model;
   }
 
   function qualityLabel(quality) {
@@ -894,16 +971,26 @@
     const n = Number(draw.values.n) || 1;
     const remaining = draw.quota ? Number(draw.quota.remaining_today) : null;
     const insufficient = remaining !== null && remaining < n;
-    const blocked = draw.submitting || active || insufficient;
+    const noModel = !catalogHasModel(draw.values.model);
+    const blocked = draw.submitting || active || insufficient || noModel;
 
     ui.submit.disabled = blocked;
-    ui.submit.classList.toggle('is-blocked', insufficient && !draw.submitting && !active);
+    ui.submit.classList.toggle(
+      'is-blocked',
+      (insufficient || noModel) && !draw.submitting && !active,
+    );
     if (draw.submitting) {
       ui.submitLabel.textContent = '正在提交';
       ui.submitMeta.textContent = '把参数交给工作室';
     } else if (active) {
       ui.submitLabel.textContent = '生成中…';
       ui.submitMeta.textContent = '完成前无法提交新任务';
+    } else if (noModel) {
+      ui.submitLabel.textContent = '暂无可用模型';
+      ui.submitMeta.textContent =
+        state.modelState === 'error'
+          ? '模型列表加载失败，请刷新页面重试'
+          : '请联系管理员启用模型';
     } else if (insufficient) {
       ui.submitLabel.textContent = '额度不足';
       ui.submitMeta.textContent = `今日只剩 ${remaining} 张`;
@@ -931,12 +1018,21 @@
     const wrap = el('div', 'select-wrap');
     const select = el('select', 'input select');
     select.id = selectId;
-    for (const [optionValue, optionText] of options) {
-      const option = el('option', null, optionText);
-      option.value = optionValue;
+    if (!options.length) {
+      const option = el('option', null, '暂无可用模型');
+      option.value = '';
+      option.disabled = true;
+      option.selected = true;
       select.append(option);
+      select.disabled = true;
+    } else {
+      for (const [optionValue, optionText] of options) {
+        const option = el('option', null, optionText);
+        option.value = optionValue;
+        select.append(option);
+      }
+      select.value = value;
     }
-    select.value = value;
     wrap.append(select);
     field.append(label, wrap);
     return { field, select };
@@ -1009,13 +1105,15 @@
     const config = el('div', 'draw-config');
 
     const modelField = makeSelectField(
-      DRAW_MODELS.map(([value, label]) => [value, label]),
+      catalogSelectOptions(),
       draw.values.model,
       'Model',
       '模型',
     );
+    draw.els.modelSelect = modelField.select;
     modelField.select.addEventListener('change', () => {
       draw.values.model = modelField.select.value;
+      updateSubmitAvailability();
     });
     config.append(modelField.field);
 
@@ -1789,6 +1887,11 @@
     const prompt = draw.values.prompt.trim();
     const n = Number(draw.values.n) || 1;
 
+    if (!catalogHasModel(draw.values.model)) {
+      showDrawError('当前没有可用模型，请联系管理员启用后再试。');
+      return;
+    }
+
     if (!prompt) {
       showDrawError('先写一句提示词，再开始生成。');
       if (draw.els.prompt) draw.els.prompt.focus();
@@ -2300,7 +2403,7 @@
     }
 
     if (params.model) {
-      if (DRAW_MODELS.some(([value]) => value === params.model)) {
+      if (catalogHasModel(params.model)) {
         values.model = params.model;
         applied.push('模型');
       } else {
@@ -3123,6 +3226,10 @@
     'cannot demote self': '不能更改自己的管理员角色。',
     'at least one active admin required': '系统需要至少保留一个启用中的管理员。',
     'gallery post not found': '这条分享已经不在了。',
+    'at least one model required': '至少需要启用一个模型。',
+    'model not supported by MCP': '这个模型当前不被上游 MCP 支持，请刷新后重试。',
+    'default model must be enabled': '默认模型必须在已启用的模型里。',
+    'generation service unavailable': '生成服务暂时不可用，请稍后再试。',
     forbidden: '没有权限进行这个操作。',
   };
 
@@ -4560,6 +4667,296 @@
     return panel;
   }
 
+  /* ---- Model management ------------------------------------- */
+
+  function buildAdminModelsPanel(ctx) {
+    const panel = el('section', 'admin-panel admin-panel--models');
+    const head = el('div', 'admin-panel-head');
+    const titles = el('div', 'admin-panel-titles');
+    titles.append(
+      el('p', 'admin-panel-kicker', 'MODELS · 模型'),
+      el('h2', 'admin-panel-title', '生图模型'),
+      el(
+        'p',
+        'admin-panel-note',
+        '从上游 MCP 获取全部模型，勾选后用户画图页只显示启用项。',
+      ),
+    );
+
+    const actions = el('div', 'admin-panel-actions');
+    const refresh = adminButton('从 MCP 刷新', {
+      icon: 'refresh',
+      size: 'sm',
+      onClick: () => loadAdminModels(ctx, true),
+    });
+    const save = adminButton('保存启用模型', {
+      tone: 'primary',
+      icon: 'check',
+      size: 'sm',
+      onClick: (button) => saveAdminModels(ctx, button),
+    });
+    save.disabled = true;
+    ctx.dom.modelRefresh = refresh;
+    ctx.dom.modelSave = save;
+    actions.append(refresh, save);
+    head.append(titles, actions);
+
+    const body = el('div', 'admin-models');
+    ctx.dom.modelsBody = body;
+    panel.append(head, body);
+    return panel;
+  }
+
+  async function loadAdminModels(ctx, manual) {
+    if (!ctx.alive) return;
+    if (ctx.dom.modelRefresh) ctx.dom.modelRefresh.disabled = true;
+    ctx.modelsState = ctx.models.length ? 'refreshing' : 'loading';
+    renderAdminModels(ctx);
+    try {
+      const payload = await api('/api/admin/models');
+      if (!ctx.alive) return;
+
+      const available = Array.isArray(payload && payload.available) ? payload.available : [];
+      const enabled = Array.isArray(payload && payload.enabled) ? payload.enabled : [];
+      const catalog = [];
+      const seen = new Set();
+      for (const item of available) {
+        const id = item && item.id ? String(item.id) : '';
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        catalog.push({ id, label: String(item.label || id) });
+      }
+      // Keep models that are already enabled visible even when MCP is down.
+      for (const raw of enabled) {
+        const id = String(raw || '');
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        catalog.push({ id, label: id, offline: true });
+      }
+
+      ctx.models = catalog;
+      ctx.modelsError = payload && payload.error ? String(payload.error) : null;
+      ctx.modelsLocked = !available.length;
+      ctx.modelSelection = new Set(enabled.map(String));
+      ctx.modelDefault =
+        payload && payload.default_model ? String(payload.default_model) : '';
+      if (!ctx.modelSelection.has(ctx.modelDefault)) {
+        ctx.modelDefault = ctx.modelSelection.values().next().value || '';
+      }
+      ctx.modelsState = 'ready';
+      renderAdminModels(ctx);
+      if (manual) toast('模型列表已刷新');
+    } catch (error) {
+      if (!ctx.alive) return;
+      ctx.modelsError = adminErrorMessage(error, '模型列表没有加载成功。');
+      ctx.modelsState = ctx.models.length ? 'ready' : 'error';
+      renderAdminModels(ctx);
+      if (manual) toast(ctx.modelsError);
+    } finally {
+      if (ctx.alive && ctx.dom.modelRefresh) ctx.dom.modelRefresh.disabled = false;
+    }
+  }
+
+  function renderAdminModels(ctx) {
+    const host = ctx.dom.modelsBody;
+    if (!host) return;
+    host.textContent = '';
+
+    if (ctx.modelsState === 'loading') {
+      host.append(adminLoading('正在从 MCP 读取模型…'));
+      if (ctx.dom.modelSave) ctx.dom.modelSave.disabled = true;
+      return;
+    }
+    if (ctx.modelsState === 'error' && !ctx.models.length) {
+      host.append(
+        adminVoid('模型列表暂时不可用', ctx.modelsError || '请稍后重试。', {
+          kicker: 'OFFLINE',
+        }),
+      );
+      if (ctx.dom.modelSave) ctx.dom.modelSave.disabled = true;
+      return;
+    }
+
+    if (ctx.modelsError) {
+      const warning = el('div', 'admin-models-warning');
+      warning.setAttribute('role', 'status');
+      warning.append(
+        adminIcon('power'),
+        el(
+          'p',
+          'admin-models-warning-text',
+          '上游 MCP 暂不可用，当前只显示已启用模型；恢复后可刷新获取全部模型。',
+        ),
+      );
+      host.append(warning);
+    }
+
+    if (!ctx.models.length) {
+      host.append(
+        adminVoid('还没有可用的模型', '上游 MCP 没有返回任何模型，稍后刷新再试。', {
+          kicker: 'EMPTY',
+        }),
+      );
+      if (ctx.dom.modelSave) ctx.dom.modelSave.disabled = true;
+      return;
+    }
+
+    const list = el('div', 'admin-model-list');
+    list.setAttribute('role', 'group');
+    list.setAttribute('aria-label', '可选生图模型');
+    for (const model of ctx.models) {
+      list.append(buildAdminModelRow(ctx, model));
+    }
+    host.append(list);
+
+    const foot = el('div', 'admin-models-foot');
+    const tally = el('p', 'admin-models-tally');
+    tally.setAttribute('aria-live', 'polite');
+    ctx.dom.modelTally = tally;
+    const hint = el(
+      'p',
+      'admin-models-hint',
+      ctx.modelsLocked
+        ? '离线状态只能保持现有模型，默认模型仍可调整。'
+        : '右侧「默认」用于选择新任务默认使用的模型。',
+    );
+    foot.append(tally, hint);
+    host.append(foot);
+
+    syncAdminModelsUI(ctx);
+  }
+
+  function buildAdminModelRow(ctx, model) {
+    const row = el('div', 'admin-model-row');
+    row.dataset.model = model.id;
+
+    const checkLabel = el('label', 'admin-model-check');
+    const box = el('input');
+    box.type = 'checkbox';
+    box.value = model.id;
+    box.checked = ctx.modelSelection.has(model.id);
+    box.disabled = ctx.modelsLocked;
+    box.setAttribute('aria-label', `启用 ${model.label}`);
+    const mark = el('span', 'admin-model-mark');
+    mark.setAttribute('aria-hidden', 'true');
+    mark.innerHTML = ADMIN_ICONS.check;
+    checkLabel.append(box, mark);
+    box.addEventListener('change', () => {
+      if (box.checked) ctx.modelSelection.add(model.id);
+      else ctx.modelSelection.delete(model.id);
+      if (!ctx.modelSelection.size) {
+        ctx.modelDefault = '';
+      } else if (!ctx.modelSelection.has(ctx.modelDefault)) {
+        ctx.modelDefault = ctx.modelSelection.values().next().value;
+      }
+      syncAdminModelsUI(ctx);
+    });
+
+    const info = el('div', 'admin-model-info');
+    const labelLine = el('span', 'admin-model-label', model.label);
+    if (!model.offline && model.label === model.id) {
+      labelLine.append(adminBadge('新模型', 'muted'));
+    }
+    info.append(labelLine, el('span', 'admin-model-id', model.id));
+
+    const defLabel = el('label', 'admin-model-default');
+    const radio = el('input');
+    radio.type = 'radio';
+    radio.name = 'adminModelDefault';
+    radio.value = model.id;
+    radio.checked = ctx.modelSelection.has(model.id) && model.id === ctx.modelDefault;
+    radio.disabled = !ctx.modelSelection.has(model.id);
+    radio.setAttribute('aria-label', `把 ${model.label} 设为默认模型`);
+    defLabel.append(radio, el('span', 'admin-model-default-text', '默认'));
+    radio.addEventListener('change', () => {
+      if (!radio.checked) return;
+      ctx.modelDefault = model.id;
+      syncAdminModelsUI(ctx);
+    });
+
+    row.append(checkLabel, info, defLabel);
+    return row;
+  }
+
+  function syncAdminModelsUI(ctx) {
+    const host = ctx.dom.modelsBody;
+    const list = host ? $('.admin-model-list', host) : null;
+    if (list) {
+      for (const row of $$('.admin-model-row', list)) {
+        const id = row.dataset.model;
+        const enabled = ctx.modelSelection.has(id);
+        const box = $('.admin-model-check input', row);
+        const radio = $('.admin-model-default input', row);
+        const defLabel = $('.admin-model-default', row);
+        if (box) box.checked = enabled;
+        if (radio) {
+          radio.checked = enabled && id === ctx.modelDefault;
+          radio.disabled = !enabled;
+        }
+        if (defLabel) {
+          defLabel.classList.toggle(
+            'is-active',
+            enabled && id === ctx.modelDefault,
+          );
+        }
+        row.classList.toggle('is-off', !enabled);
+      }
+    }
+    if (ctx.dom.modelTally) {
+      const count = ctx.modelSelection.size;
+      ctx.dom.modelTally.textContent = `已启用 ${count} / 共 ${ctx.models.length} 个模型`;
+    }
+    if (ctx.dom.modelSave) {
+      ctx.dom.modelSave.disabled = ctx.modelSelection.size === 0;
+    }
+  }
+
+  async function saveAdminModels(ctx, button) {
+    if (!ctx.alive) return;
+    const enabled = ctx.models
+      .map((model) => model.id)
+      .filter((id) => ctx.modelSelection.has(id));
+    if (!enabled.length) {
+      toast('至少启用一个模型后再保存。');
+      return;
+    }
+    let def = ctx.modelDefault;
+    if (!enabled.includes(def)) def = enabled[0];
+
+    setBusy(button, true, '保存中');
+    try {
+      const payload = await api('/api/admin/models', {
+        method: 'PATCH',
+        body: JSON.stringify({ enabled_models: enabled, default_model: def }),
+      });
+      if (ctx.alive) {
+        const nextEnabled = Array.isArray(payload && payload.enabled)
+          ? payload.enabled.map(String)
+          : enabled;
+        ctx.modelSelection = new Set(nextEnabled);
+        ctx.modelDefault =
+          payload && payload.default_model ? String(payload.default_model) : def;
+        if (!ctx.modelSelection.has(ctx.modelDefault)) {
+          ctx.modelDefault = ctx.modelSelection.values().next().value || '';
+        }
+        ctx.modelsError = payload && payload.error ? String(payload.error) : null;
+        ctx.modelsLocked = !(
+          payload &&
+          Array.isArray(payload.available) &&
+          payload.available.length
+        );
+        renderAdminModels(ctx);
+      }
+      toast('模型设置已保存');
+      await loadModelsCatalog().catch(() => {});
+    } catch (error) {
+      toast(adminErrorMessage(error, '模型设置没有保存，请稍后再试。'));
+    } finally {
+      setBusy(button, false);
+      if (ctx.alive) syncAdminModelsUI(ctx);
+    }
+  }
+
   function renderAdminView(body) {
     if (adminCtx) adminCtx.alive = false;
     const ctx = {
@@ -4574,6 +4971,12 @@
       postsState: 'loading',
       postsError: null,
       filter: 'all',
+      models: [],
+      modelsState: 'loading',
+      modelsError: null,
+      modelsLocked: false,
+      modelSelection: new Set(),
+      modelDefault: '',
     };
     adminCtx = ctx;
 
@@ -4584,10 +4987,16 @@
     stats.append(...buildAdminStatSkeleton().childNodes);
     ctx.dom.stats = stats;
 
-    wrap.append(stats, buildAdminUsersPanel(ctx), buildAdminReviewPanel(ctx));
+    wrap.append(
+      stats,
+      buildAdminModelsPanel(ctx),
+      buildAdminUsersPanel(ctx),
+      buildAdminReviewPanel(ctx),
+    );
     body.append(wrap);
 
     loadAdminStats(ctx);
+    loadAdminModels(ctx);
     loadAdminUsers(ctx);
     loadAdminPosts(ctx);
   }
@@ -4676,6 +5085,7 @@
       });
       const user = await api('/api/auth/me', { allow401: true });
       els.loginPassword.value = '';
+      await loadModelsCatalog().catch(() => {});
       enterApp(user);
     } catch (error) {
       if (error.status === 401 || error.detail === 'invalid credentials') {
@@ -4909,8 +5319,10 @@
       els.bootScreen.hidden = true;
     }, 460);
 
-    if (user) enterApp(user);
-    else if (offline) showLogin({ error: LOGIN_MESSAGES.network_error });
+    if (user) {
+      await loadModelsCatalog().catch(() => {});
+      enterApp(user);
+    } else if (offline) showLogin({ error: LOGIN_MESSAGES.network_error });
     else showLogin();
   }
 
