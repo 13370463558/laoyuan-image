@@ -189,6 +189,12 @@ class GenerationService:
         self._tasks = []
         self._started = False
         self._cancelled: set[int] = set()
+        self._models_lock = asyncio.Lock()
+
+    @property
+    def models_lock(self) -> asyncio.Lock:
+        """Serialise model updates so memory and config.json never diverge."""
+        return self._models_lock
 
     # -- model selection ---------------------------------------------------
     def update_models(self, enabled_models, default_model=None):

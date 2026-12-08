@@ -1,5 +1,6 @@
 """Admin API: user management, statistics and gallery moderation."""
 
+import asyncio
 import secrets
 import time
 from pathlib import Path
@@ -224,6 +225,9 @@ def update_gallery(
 # Model management
 # ---------------------------------------------------------------------------
 
+MCP_MODELS_TIMEOUT = 5.0
+
+
 def _service(request: Request) -> "generation.GenerationService":
     service = getattr(request.app.state, "generation_service", None)
     if service is None:
@@ -268,7 +272,13 @@ async def _list_mcp_models(request: Request) -> tuple[list[str] | None, str | No
             if factory is not None
             else generation.default_mcp_client(settings)
         )
-        tools = await client.list_tools()
+        # list_tools() includes the initialize handshake; bound both so a hung
+        # upstream cannot block an admin request for the client's 600s timeout.
+        tools = await asyncio.wait_for(
+            client.list_tools(), timeout=MCP_MODELS_TIMEOUT
+        )
+    except asyncio.TimeoutError:
+        return None, "mcp timeout"
     except Exception:
         return None, "mcp unavailable"
     finally:
@@ -316,27 +326,32 @@ async def update_models(
         raise HTTPException(status_code=400, detail="at least one model required")
 
     available, error = await _list_mcp_models(request)
-    # Without a live catalog only the models already enabled may be kept;
-    # otherwise an offline MCP would let an admin store arbitrary values.
-    supported = available if available is not None else list(service.allowed_models)
-    if any(model not in supported for model in enabled):
-        raise HTTPException(status_code=400, detail="model not supported by MCP")
-
     default = str(body.default_model or "").strip() or None
-    if default is not None and default not in enabled:
-        raise HTTPException(
-            status_code=400, detail="default model must be enabled"
-        )
-    default = default or enabled[0]
 
-    service.update_models(enabled, default)
-    app_config = request.app.state.config
-    app_config["allowed_models"] = list(enabled)
-    app_config["default_model"] = default
-    config.save_config(
-        Path(db_path).parent / "config.json",
-        {"allowed_models": list(enabled), "default_model": default},
-    )
+    # Validate against the live service state and persist while holding the
+    # lock, so two concurrent PATCHes cannot leave memory and config.json
+    # disagreeing about which models are enabled.
+    async with service.models_lock:
+        # Without a live catalog only the models already enabled may be kept;
+        # otherwise an offline MCP would let an admin store arbitrary values.
+        supported = (
+            available if available is not None else list(service.allowed_models)
+        )
+        if any(model not in supported for model in enabled):
+            raise HTTPException(status_code=400, detail="model not supported by MCP")
+        if default is not None and default not in enabled:
+            raise HTTPException(
+                status_code=400, detail="default model must be enabled"
+            )
+        default = default or enabled[0]
+        service.update_models(enabled, default)
+        app_config = request.app.state.config
+        app_config["allowed_models"] = list(enabled)
+        app_config["default_model"] = default
+        config.save_config(
+            Path(db_path).parent / "config.json",
+            {"allowed_models": list(enabled), "default_model": default},
+        )
     _audit(
         db_path,
         admin["id"],

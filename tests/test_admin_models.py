@@ -1,5 +1,6 @@
 """Admin model management: MCP discovery, enablement and user-facing catalog."""
 
+import asyncio
 import stat
 import time
 
@@ -301,3 +302,109 @@ def test_service_default_model_falls_back_to_first_allowed(db_path):
     assert service.default_model == "b/two"
     assert service.config["allowed_models"] == ["b/two", "c/three"]
     assert service.config["default_model"] == "b/two"
+
+
+def test_mcp_timeout_is_bounded_and_falls_back(db_path, monkeypatch):
+    from app import admin as admin_module
+    from app.main import create_app
+
+    monkeypatch.setattr(admin_module, "MCP_MODELS_TIMEOUT", 0.05)
+
+    class HangingMCP:
+        def __init__(self):
+            self.closed = False
+
+        async def connect(self):
+            return None
+
+        async def list_tools(self):
+            await asyncio.sleep(30)
+
+        async def aclose(self):
+            self.closed = True
+
+    stub = HangingMCP()
+    app = create_app(db_path=db_path, mcp_factory=lambda: stub)
+    with TestClient(app) as client:
+        _insert_user(db_path, "root", "u-root", role="admin")
+        _login(client, "root")
+
+        started = time.monotonic()
+        response = client.get("/api/admin/models")
+        elapsed = time.monotonic() - started
+
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["error"] == "mcp timeout"
+        assert data["available"] == []
+        assert data["enabled"] == DEFAULT_MODELS
+        assert elapsed < 2.0, f"request blocked for {elapsed:.2f}s"
+        assert stub.closed
+
+        # Offline fallback still lets the admin keep the current models.
+        kept = client.patch(
+            "/api/admin/models",
+            json={"enabled_models": [DEFAULT_MODELS[0]]},
+            headers=_csrf(client),
+        )
+        assert kept.status_code == 200, kept.text
+        assert kept.json()["enabled"] == [DEFAULT_MODELS[0]]
+
+
+@pytest.mark.asyncio
+async def test_models_lock_serialises_updates(db_path):
+    from app.generation import GenerationService
+
+    cfg = {
+        "allowed_models": ["a/one", "b/two"],
+        "default_model": "a/one",
+        "generation_concurrency": 1,
+    }
+    service = GenerationService(db_path, db_path.parent, cfg, mcp_factory=lambda: None)
+    assert isinstance(service.models_lock, asyncio.Lock)
+
+    order = []
+
+    async def apply(models, delay):
+        async with service.models_lock:
+            order.append(("start", models[0]))
+            await asyncio.sleep(delay)
+            service.update_models(models)
+            order.append(("end", models[0]))
+
+    await asyncio.gather(apply(["a/one"], 0.02), apply(["b/two"], 0))
+
+    # The slow holder finishes before the second task enters the section.
+    assert order == [
+        ("start", "a/one"),
+        ("end", "a/one"),
+        ("start", "b/two"),
+        ("end", "b/two"),
+    ]
+    assert service.allowed_models == ("b/two",)
+
+
+def test_patch_holds_lock_across_update_and_save(models_client, monkeypatch):
+    from app import admin as admin_module
+
+    client, db_path, _stub = models_client
+    real_save = admin_module.config.save_config
+    seen = {}
+
+    def spy(path, updates):
+        service = client.app.state.generation_service
+        seen["locked"] = service.models_lock.locked()
+        seen["enabled_in_memory"] = list(service.allowed_models)
+        return real_save(path, updates)
+
+    monkeypatch.setattr(admin_module.config, "save_config", spy)
+    enabled = [DEFAULT_MODELS[0], NEW_MODEL]
+    response = client.patch(
+        "/api/admin/models",
+        json={"enabled_models": enabled},
+        headers=_csrf(client),
+    )
+    assert response.status_code == 200, response.text
+    assert seen["locked"] is True
+    assert seen["enabled_in_memory"] == enabled
+    assert response.json()["enabled"] == enabled
