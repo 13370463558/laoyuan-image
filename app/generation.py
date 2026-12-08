@@ -358,23 +358,22 @@ class GenerationService:
                 self._active[generation_id] = task
                 await task
             except asyncio.CancelledError:
-                user_cancel = (
-                    task is not None
-                    and task.cancelled()
-                    and not self._stopping
-                    and generation_id in self._cancel_requested
-                )
-                if user_cancel:
-                    # ``cancel_generation`` already refunded the quota; keep
-                    # serving the rest of the queue.
-                    logger.info("generation %s cancelled by user", generation_id)
-                    continue
                 if task is not None and not task.done():
                     task.cancel()
                     try:
                         await task
                     except asyncio.CancelledError:
                         pass
+                if not self._stopping:
+                    # Either a user cancel (``cancel_generation`` already
+                    # refunded) or a stray CancelledError from the child. Refund
+                    # is idempotent, and the worker must keep serving the queue.
+                    logger.warning("generation %s cancelled", generation_id)
+                    try:
+                        self.refund_quota(generation_id, "cancelled")
+                    except Exception:  # noqa: BLE001
+                        logger.exception("refund failed for %s", generation_id)
+                    continue
                 raise
             except Exception as exc:  # noqa: BLE001 - every failure refunds quota
                 logger.warning("generation %s failed: %s", generation_id, exc)
@@ -396,17 +395,30 @@ class GenerationService:
         return rows[0][0] if rows else None
 
     async def _process(self, generation_id):
-        if generation_id in self._cancel_requested:
-            return
         rows = db.query(
             self.db_path,
             "SELECT user_id, prompt, model, size, resolution, quality, n, "
-            "reference_files FROM generations WHERE id = ?",
+            "reference_files, status FROM generations WHERE id = ?",
             (generation_id,),
         )
         if not rows:
             return
-        user_id, prompt, model, size, resolution, quality, n, reference_files = rows[0]
+        (
+            user_id,
+            prompt,
+            model,
+            size,
+            resolution,
+            quality,
+            n,
+            reference_files,
+            status,
+        ) = rows[0]
+        if generation_id in self._cancel_requested or status != "queued":
+            # Cancelled while queued (or refunded elsewhere): drop any files the
+            # submission already wrote (reference uploads).
+            self._purge_generation_files(user_id, generation_id)
+            return
         updated = db.execute(
             self.db_path,
             "UPDATE generations SET status = 'running', started_at = ? "
@@ -665,7 +677,7 @@ class GenerationService:
             return None
 
     def _purge_generation_files(self, user_id, generation_id):
-        """Remove every file a failed save attempt may have left behind."""
+        """Remove every file a failed or cancelled generation may have left."""
         try:
             image_dir = storage.safe_join(
                 self.data_dir, "images", str(user_id), str(generation_id)
@@ -674,6 +686,9 @@ class GenerationService:
         except ValueError:
             return
         shutil.rmtree(image_dir, ignore_errors=True)
+        shutil.rmtree(
+            self._upload_dir(user_id, generation_id), ignore_errors=True
+        )
         for path in thumbs_dir.glob(f"{generation_id}_*"):
             try:
                 path.unlink()

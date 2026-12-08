@@ -723,3 +723,89 @@ def test_api_cancel_finished_generation_returns_409(user_client, db_path):
     )
     assert response.status_code == 409
     assert _usage(db_path, "u-carol") == 3
+
+
+class StrayCancelledErrorMCP:
+    """First call raises CancelledError without the task itself being cancelled."""
+
+    def __init__(self, images):
+        self.images = list(images)
+        self.calls = 0
+
+    async def generate_image(self, **_kwargs):
+        self.calls += 1
+        if self.calls == 1:
+            raise asyncio.CancelledError()
+        return list(self.images)
+
+    async def aclose(self):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_stray_cancelled_error_does_not_kill_worker(db_path, sample_png_bytes):
+    from app.generation import GenerationRequest
+
+    _prepare_db(db_path)
+    fake = StrayCancelledErrorMCP([sample_png_bytes])
+    service = _service(db_path, fake)
+    await service.start()
+    try:
+        first = await service.submit(
+            "u-carol", GenerationRequest(prompt="boom", model=MODEL, n=2), []
+        )
+        status, error, result_files, _n = await _wait_terminal(db_path, first)
+        assert status == "failed"
+        assert "cancelled" in (error or "")
+        assert result_files is None
+        assert _usage(db_path, "u-carol") == 0
+
+        # The worker survived the stray CancelledError and keeps consuming.
+        second = await service.submit(
+            "u-carol", GenerationRequest(prompt="still alive", model=MODEL, n=1), []
+        )
+        status, error, result_files, _n = await _wait_terminal(db_path, second)
+        assert status == "succeeded", error
+        assert len(json.loads(result_files)) == 1
+        assert _usage(db_path, "u-carol") == 1
+        assert len(service._tasks) == 1 and not service._tasks[0].done()
+    finally:
+        await service.stop()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_queued_generation_removes_reference_uploads(
+    db_path, sample_png_bytes
+):
+    from app.generation import GenerationRequest
+
+    _prepare_db(db_path)
+    fake = BlockingMCP([sample_png_bytes])
+    service = _service(db_path, fake)
+    await service.start()
+    try:
+        first = await service.submit(
+            "u-carol", GenerationRequest(prompt="first", model=MODEL, n=1), []
+        )
+        await asyncio.wait_for(fake.started.wait(), 5)
+        second = await service.submit(
+            "u-carol",
+            GenerationRequest(prompt="queued refs", model=MODEL, n=1),
+            [("ref.png", sample_png_bytes)],
+        )
+        upload_dir = db_path.parent / "uploads" / "u-carol" / second
+        assert upload_dir.is_dir()
+
+        assert await service.cancel_generation(second) is True
+        assert _generation(db_path, second)[0] == "failed"
+
+        fake.gate.set()
+        status, error, _files, _n = await _wait_terminal(db_path, first)
+        assert status == "succeeded", error
+
+        deadline = time.monotonic() + 5
+        while upload_dir.exists() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        assert not upload_dir.exists()
+    finally:
+        await service.stop()
