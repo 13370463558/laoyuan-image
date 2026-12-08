@@ -101,6 +101,15 @@ curl -s https://image.example.com/healthz
 - `GET /api/models`（登录用户）：返回 `{"models": [{"id", "label"}], "default_model"}`，只包含管理员启用的模型；提交生成时后端同样按该列表校验，未启用的模型返回 400 `model not allowed`。
 
 
+### 取消生成
+
+`POST /api/generations/{id}/cancel`（需登录 + CSRF，仅任务 owner 或管理员）：
+
+- `queued` 任务：立即置为 `failed`（`error` 为 `cancelled by user`），退回预扣额度。
+- `running` 任务：尽力中断进行中的 MCP 调用并置为 `failed`、退回额度；worker 本身继续消费后续队列。
+- 已结束（`succeeded`/`failed`）或不存在：返回 `409 generation not active` / `404`，不会重复退款。
+- 成功返回 `{"ok": true, "status": "failed"}`。
+
 ## 安全说明
 
 - 除 `/api/auth/login` 外，所有 `/api/*` 请求要求登录；写操作（POST/PUT/PATCH/DELETE）要求 `X-CSRF-Token` 请求头，值与 `ly_csrf` cookie 一致。

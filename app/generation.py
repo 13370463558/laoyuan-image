@@ -188,7 +188,9 @@ class GenerationService:
         self._queue = asyncio.Queue()
         self._tasks = []
         self._started = False
-        self._cancelled: set[int] = set()
+        self._active: dict[str, asyncio.Task] = {}
+        self._cancel_requested: set[str] = set()
+        self._stopping = False
         self._models_lock = asyncio.Lock()
 
     @property
@@ -223,17 +225,25 @@ class GenerationService:
         if self._started:
             return
         self._started = True
+        self._stopping = False
         self._recover_interrupted()
         for _ in range(self._concurrency):
             self._tasks.append(asyncio.create_task(self._worker()))
 
     async def stop(self):
+        self._stopping = True
         tasks, self._tasks = self._tasks, []
         self._started = False
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        # Cancel any child task a worker may have lost hold of mid-shutdown.
+        active, self._active = list(self._active.values()), {}
+        for task in active:
+            task.cancel()
+        if active:
+            await asyncio.gather(*active, return_exceptions=True)
 
     def _recover_interrupted(self):
         """Fail generations left queued/running by a previous process and refund."""
@@ -340,9 +350,31 @@ class GenerationService:
     async def _worker(self):
         while True:
             generation_id = await self._queue.get()
+            task = None
             try:
-                await self._process(generation_id)
+                # Run each generation in its own task so a user cancel can
+                # interrupt the in-flight MCP call without killing the worker.
+                task = asyncio.create_task(self._process(generation_id))
+                self._active[generation_id] = task
+                await task
             except asyncio.CancelledError:
+                user_cancel = (
+                    task is not None
+                    and task.cancelled()
+                    and not self._stopping
+                    and generation_id in self._cancel_requested
+                )
+                if user_cancel:
+                    # ``cancel_generation`` already refunded the quota; keep
+                    # serving the rest of the queue.
+                    logger.info("generation %s cancelled by user", generation_id)
+                    continue
+                if task is not None and not task.done():
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
                 raise
             except Exception as exc:  # noqa: BLE001 - every failure refunds quota
                 logger.warning("generation %s failed: %s", generation_id, exc)
@@ -351,9 +383,21 @@ class GenerationService:
                 except Exception:  # noqa: BLE001
                     logger.exception("refund failed for %s", generation_id)
             finally:
+                self._active.pop(generation_id, None)
+                self._cancel_requested.discard(generation_id)
                 self._queue.task_done()
 
+    def _status(self, generation_id):
+        rows = db.query(
+            self.db_path,
+            "SELECT status FROM generations WHERE id = ?",
+            (generation_id,),
+        )
+        return rows[0][0] if rows else None
+
     async def _process(self, generation_id):
+        if generation_id in self._cancel_requested:
+            return
         rows = db.query(
             self.db_path,
             "SELECT user_id, prompt, model, size, resolution, quality, n, "
@@ -395,6 +439,13 @@ class GenerationService:
         if not images:
             raise MCPError("MCP generate_image returned no images")
 
+        if generation_id in self._cancel_requested or (
+            self._status(generation_id) != "running"
+        ):
+            # Cancelled (or refunded elsewhere) while the MCP call was in flight.
+            self._purge_generation_files(user_id, generation_id)
+            return
+
         result_paths = []
         try:
             for index, data in enumerate(images):
@@ -425,6 +476,25 @@ class GenerationService:
             self._audit_partial(generation_id, user_id, int(n), len(result_paths))
 
     # -- refunds -----------------------------------------------------------
+    async def cancel_generation(self, generation_id) -> bool:
+        """Cancel a queued/running generation and refund its quota.
+
+        Returns ``False`` when the generation is already finished or missing, so
+        the caller can answer 409 without refunding twice. Must be awaited on the
+        event loop thread because it cancels the generation's asyncio task.
+        """
+        with db.transaction(self.db_path) as conn:
+            refunded = self._refund_locked(
+                conn, generation_id, "cancelled by user", int(time.time())
+            )
+        if not refunded:
+            return False
+        self._cancel_requested.add(generation_id)
+        task = self._active.get(generation_id)
+        if task is not None and not task.done():
+            task.cancel()
+        return True
+
     def refund_quota(self, generation_id, error=None):
         """Mark an unfinished generation failed and return its pre-deducted n."""
         with db.transaction(self.db_path) as conn:
@@ -796,6 +866,24 @@ def get_generation(
     _service_obj, generation = _detail(request, generation_id)
     _access(generation, user)
     return generation
+
+
+@api_router.post("/{generation_id}/cancel")
+async def cancel_generation(
+    generation_id: str,
+    request: Request,
+    user: dict = Depends(auth.get_current_user),
+):
+    """Cancel a queued/running generation and refund the pre-deducted quota."""
+    if not auth.csrf_ok(request):
+        raise HTTPException(status_code=403, detail="csrf_failed")
+    service, generation = _detail(request, generation_id)
+    _access(generation, user)
+    if generation["status"] not in ("queued", "running"):
+        raise HTTPException(status_code=409, detail="generation not active")
+    if not await service.cancel_generation(generation_id):
+        raise HTTPException(status_code=409, detail="generation not active")
+    return {"ok": True, "status": "failed"}
 
 
 @api_router.delete("/{generation_id}")

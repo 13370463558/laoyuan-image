@@ -502,3 +502,224 @@ def test_admin_can_view_other_users_generation(fake_client):
     detail = client.get(f"/api/generations/{generation_id}")
     assert detail.status_code == 200
     assert detail.json()["user_id"] == "u-carol"
+
+
+# ---------------------------------------------------------------------------
+# Cancelling queued / running generations
+# ---------------------------------------------------------------------------
+
+
+class BlockingMCP:
+    """MCP double that blocks its first call until released or cancelled."""
+
+    def __init__(self, images):
+        self.images = list(images)
+        self.gate = asyncio.Event()
+        self.started = asyncio.Event()
+        self.calls = 0
+        self.cancelled = 0
+
+    async def generate_image(self, **_kwargs):
+        self.calls += 1
+        self.started.set()
+        if self.calls == 1:
+            try:
+                await self.gate.wait()
+            except asyncio.CancelledError:
+                self.cancelled += 1
+                raise
+        return list(self.images)
+
+    async def aclose(self):
+        pass
+
+
+def _wait_status(db_path, generation_id, wanted, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        row = _generation(db_path, generation_id)
+        if row[0] == wanted:
+            return row
+        time.sleep(0.01)
+    raise AssertionError(f"{generation_id} never reached {wanted}: {row}")
+
+
+def _insert_generation(db_path, generation_id, status="running", n=1, user_id="u-carol"):
+    from app import db
+
+    now = int(time.time())
+    db.execute(
+        db_path,
+        "INSERT INTO generations (id, user_id, prompt, model, n, status, "
+        "created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (generation_id, user_id, "p", MODEL, n, status, now),
+    )
+
+
+@pytest.mark.asyncio
+async def test_cancel_running_generation_refunds_and_worker_survives(
+    db_path, sample_png_bytes
+):
+    from app.generation import GenerationRequest
+
+    _prepare_db(db_path)
+    fake = BlockingMCP([sample_png_bytes])
+    service = _service(db_path, fake)
+    await service.start()
+    try:
+        generation_id = await service.submit(
+            "u-carol", GenerationRequest(prompt="cancel me", model=MODEL, n=2), []
+        )
+        await asyncio.wait_for(fake.started.wait(), 5)
+        assert _usage(db_path, "u-carol") == 2
+        assert _generation(db_path, generation_id)[0] == "running"
+
+        assert await service.cancel_generation(generation_id) is True
+        status, error, result_files, _n = await _wait_terminal(db_path, generation_id)
+        assert status == "failed"
+        assert "cancelled by user" in (error or "")
+        assert result_files is None
+        assert _usage(db_path, "u-carol") == 0
+        deadline = time.monotonic() + 5
+        while fake.cancelled != 1 and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        assert fake.cancelled == 1
+        assert not list((db_path.parent / "images").rglob("*"))
+
+        # A second cancel must not refund again.
+        assert await service.cancel_generation(generation_id) is False
+        assert _usage(db_path, "u-carol") == 0
+
+        # The worker is still alive and serves the next generation.
+        next_id = await service.submit(
+            "u-carol", GenerationRequest(prompt="after cancel", model=MODEL, n=1), []
+        )
+        status, error, result_files, _n = await _wait_terminal(db_path, next_id)
+        assert status == "succeeded", error
+        assert len(json.loads(result_files)) == 1
+        assert _usage(db_path, "u-carol") == 1
+    finally:
+        await service.stop()
+
+
+@pytest.mark.asyncio
+async def test_cancel_queued_generation_then_first_completes(
+    db_path, sample_png_bytes
+):
+    from app.generation import GenerationRequest
+
+    _prepare_db(db_path)
+    fake = BlockingMCP([sample_png_bytes])
+    service = _service(db_path, fake)  # concurrency = 1
+    await service.start()
+    try:
+        first = await service.submit(
+            "u-carol", GenerationRequest(prompt="first", model=MODEL, n=1), []
+        )
+        await asyncio.wait_for(fake.started.wait(), 5)
+        second = await service.submit(
+            "u-carol", GenerationRequest(prompt="second", model=MODEL, n=1), []
+        )
+        assert _generation(db_path, second)[0] == "queued"
+        assert _usage(db_path, "u-carol") == 2
+
+        assert await service.cancel_generation(second) is True
+        status, error, _files, _n = _generation(db_path, second)
+        assert status == "failed"
+        assert "cancelled by user" in (error or "")
+        assert _usage(db_path, "u-carol") == 1
+
+        fake.gate.set()
+        status, error, _files, _n = await _wait_terminal(db_path, first)
+        assert status == "succeeded", error
+        assert _usage(db_path, "u-carol") == 1
+
+        # The cancelled queue entry was dropped without breaking the worker.
+        third = await service.submit(
+            "u-carol", GenerationRequest(prompt="third", model=MODEL, n=1), []
+        )
+        status, error, _files, _n = await _wait_terminal(db_path, third)
+        assert status == "succeeded", error
+        assert fake.calls == 2
+    finally:
+        await service.stop()
+
+
+def test_api_cancel_running_generation(db_path, sample_png_bytes):
+    from app.main import create_app
+
+    fake = BlockingMCP([sample_png_bytes])
+    app = create_app(db_path=db_path, mcp_factory=lambda: fake)
+    with TestClient(app) as client:
+        _insert_user(db_path)
+        assert (
+            client.post(
+                "/api/auth/login", json={"username": "carol", "password": PASSWORD}
+            ).status_code
+            == 200
+        )
+        generation_id = _submit(client)
+        _wait_status(db_path, generation_id, "running")
+        assert _usage(db_path, "u-carol") == 1
+
+        response = client.post(
+            f"/api/generations/{generation_id}/cancel", headers=_csrf(client)
+        )
+        assert response.status_code == 200, response.text
+        assert response.json() == {"ok": True, "status": "failed"}
+
+        detail = client.get(f"/api/generations/{generation_id}").json()
+        assert detail["status"] == "failed"
+        assert "cancelled by user" in (detail["error"] or "")
+        assert detail["results"] == []
+        assert _usage(db_path, "u-carol") == 0
+
+        again = client.post(
+            f"/api/generations/{generation_id}/cancel", headers=_csrf(client)
+        )
+        assert again.status_code == 409
+        assert _usage(db_path, "u-carol") == 0
+
+        # Worker still serves the queue after the cancel.
+        follow_up = _submit(client, prompt="after cancel")
+        detail = _wait_detail(client, follow_up)
+        assert detail["status"] == "succeeded", detail
+        assert _usage(db_path, "u-carol") == 1
+
+
+def test_api_cancel_requires_csrf(user_client, db_path):
+    _insert_generation(db_path, "g-running")
+    response = user_client.post("/api/generations/g-running/cancel")
+    assert response.status_code == 403
+
+
+def test_api_cancel_rejects_non_owner(user_client, db_path):
+    _insert_user(db_path, username="dave", user_id="u-dave")
+    _insert_generation(db_path, "g-other", user_id="u-dave")
+    response = user_client.post(
+        "/api/generations/g-other/cancel", headers=_csrf(user_client)
+    )
+    assert response.status_code == 403
+
+
+def test_api_cancel_missing_returns_404(user_client):
+    response = user_client.post(
+        "/api/generations/does-not-exist/cancel", headers=_csrf(user_client)
+    )
+    assert response.status_code == 404
+
+
+def test_api_cancel_finished_generation_returns_409(user_client, db_path):
+    from app import db
+
+    _insert_generation(db_path, "g-done", status="succeeded")
+    db.execute(
+        db_path,
+        "INSERT INTO usage (user_id, day, images) VALUES (?, ?, ?)",
+        ("u-carol", db.usage_day(), 3),
+    )
+    response = user_client.post(
+        "/api/generations/g-done/cancel", headers=_csrf(user_client)
+    )
+    assert response.status_code == 409
+    assert _usage(db_path, "u-carol") == 3
