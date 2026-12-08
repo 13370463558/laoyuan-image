@@ -1628,6 +1628,79 @@ body.nav-locked {
   color: var(--danger);
 }
 
+.prompt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.prompt-head > label {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.prompt-tools {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 10px;
+}
+
+.prompt-clear {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 9px 0 7px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  letter-spacing: 0.1em;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition:
+    color 0.2s var(--ease),
+    border-color 0.2s var(--ease),
+    background 0.2s var(--ease);
+}
+
+/* Keeps the visible chip small while the tap target stays finger-sized. */
+.prompt-clear::after {
+  content: "";
+  position: absolute;
+  inset: -11px -8px;
+}
+
+.prompt-clear-mark {
+  font-size: 11.5px;
+  line-height: 1;
+}
+
+.prompt-clear-text {
+  text-transform: none;
+}
+
+.prompt-clear:hover:not(:disabled) {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+
+.prompt-clear:focus-visible {
+  outline: 2px solid var(--accent-line);
+  outline-offset: 2px;
+}
+
+.prompt-clear:disabled {
+  opacity: 0.28;
+  cursor: default;
+}
+
 .draw-config {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2266,6 +2339,86 @@ body.nav-locked {
   white-space: nowrap;
 }
 
+.task-head-side {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.task-cancel {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 27px;
+  padding: 0 12px 0 9px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.1em;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition:
+    color 0.2s var(--ease),
+    border-color 0.2s var(--ease),
+    background 0.2s var(--ease);
+}
+
+.task-cancel::after {
+  content: "";
+  position: absolute;
+  inset: -9px -6px;
+}
+
+.task-cancel .draw-icon svg {
+  width: 11px;
+  height: 11px;
+}
+
+.task-cancel:hover:not(:disabled) {
+  border-color: var(--danger-line);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.task-cancel:focus-visible {
+  outline: 2px solid var(--accent-line);
+  outline-offset: 2px;
+}
+
+.task-cancel:disabled {
+  cursor: default;
+  opacity: 0.75;
+}
+
+.task-cancel.is-busy:disabled {
+  opacity: 1;
+}
+
+.task-cancel.is-busy {
+  border-color: var(--danger-line);
+  color: var(--danger);
+}
+
+.task-cancel.is-busy .draw-icon {
+  animation: cancelPulse 1s ease-in-out infinite;
+}
+
+@keyframes cancelPulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
 .task-prompt {
   display: -webkit-box;
   margin: 15px 0 0;
@@ -2365,6 +2518,12 @@ body.nav-locked {
   border-color: var(--danger-line);
   background: var(--danger-soft);
   color: var(--danger);
+}
+
+.st--cancelled {
+  border-color: var(--line-strong);
+  background: rgba(198, 171, 124, 0.05);
+  color: var(--accent-deep);
 }
 
 /* ---- Developing skeleton --------------------------------- */
@@ -2554,23 +2713,24 @@ body.nav-locked {
 
 .result-actions {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
 }
 
 .result-act {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 3px;
+  gap: 2px;
   height: 38px;
-  padding: 0 2px;
+  padding: 0 1px;
+  overflow: hidden;
   border: 0;
   border-right: 1px solid var(--line);
   background: transparent;
   color: var(--text-faint);
   font-family: var(--font-body);
-  font-size: 10.5px;
-  letter-spacing: 0.02em;
+  font-size: 10px;
+  letter-spacing: 0.01em;
   cursor: pointer;
   transition: background 0.2s var(--ease), color 0.2s var(--ease);
 }
@@ -2596,8 +2756,28 @@ body.nav-locked {
 
 .result-act-label {
   display: inline-block;
-  min-width: 3em;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   text-align: center;
+}
+
+/* Five tiles only stay legible while the card is wide enough; a narrow
+   result card drops the icons so every label still reads in full. */
+.result-card {
+  container-type: inline-size;
+}
+
+@container (max-width: 236px) {
+  .result-act {
+    gap: 0;
+    padding: 0;
+  }
+
+  .result-act .draw-icon {
+    display: none;
+  }
 }
 
 .result-act.is-confirm {
@@ -2651,6 +2831,19 @@ body.nav-locked {
   font-size: 9.5px;
   line-height: 1.7;
   word-break: break-word;
+}
+
+.fail-card--cancelled {
+  border-color: var(--line-strong);
+  background: linear-gradient(180deg, rgba(198, 171, 124, 0.07), rgba(198, 171, 124, 0.015));
+}
+
+.fail-card--cancelled .fail-title {
+  color: var(--accent-strong);
+}
+
+.fail-card--cancelled .fail-note {
+  color: var(--text-dim);
 }
 
 .fail-actions {
@@ -3184,6 +3377,61 @@ body.lightbox-open {
   font-family: var(--font-mono);
   font-size: 8px;
   letter-spacing: 0.08em;
+}
+
+.media-actions {
+  display: flex;
+  gap: 7px;
+  margin-top: 11px;
+}
+
+.media-ref {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 11px 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.015);
+  color: var(--text-dim);
+  font-family: var(--font-body);
+  font-size: 10.5px;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition:
+    border-color 0.2s var(--ease),
+    background 0.2s var(--ease),
+    color 0.2s var(--ease);
+}
+
+.media-ref::after {
+  content: "";
+  position: absolute;
+  inset: -7px -4px;
+}
+
+.media-ref:hover:not(:disabled) {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+
+.media-ref:focus-visible {
+  outline: 2px solid var(--accent-line);
+  outline-offset: 2px;
+}
+
+.media-ref:disabled {
+  opacity: 0.7;
+  cursor: default;
+}
+
+.media-ref .collection-icon svg {
+  width: 13px;
+  height: 13px;
 }
 
 /* ---- Archive card ----------------------------------------- */
@@ -4358,13 +4606,31 @@ body.lightbox-open {
     border-right: 0;
   }
 
-  .result-act:nth-last-child(-n + 2) {
+  /* Five actions: the lone last tile spans the row, so only the real
+     final row loses its divider. */
+  .result-act:last-child,
+  .result-act:nth-last-child(2):nth-child(odd) {
     border-bottom: 0;
+  }
+
+  .result-act:nth-child(5):last-child {
+    grid-column: 1 / -1;
   }
 
   .result-act .draw-icon svg {
     width: 14px;
     height: 14px;
+  }
+
+  .task-cancel,
+  .prompt-clear {
+    height: 30px;
+    font-size: 10px;
+  }
+
+  .media-ref {
+    height: 38px;
+    font-size: 11.5px;
   }
 
   .result-zoom {

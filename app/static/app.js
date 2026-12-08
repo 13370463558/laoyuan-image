@@ -715,6 +715,7 @@
     'generation has no images': '这次生成没有返回图片。',
     'generation already saved': '已保存到我的创作，不能删除源记录。',
     'generation still running': '还在生成中，暂时不能删除。',
+    'generation not active': '这次生成已经结束了。',
     forbidden: '没有权限进行这个操作。',
   };
 
@@ -728,6 +729,8 @@
     plus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M12 6v12M6 12h12"></path></svg>',
     copy: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="8.5" y="8.5" width="11" height="11" rx="2"></rect><path d="M15.5 8.5v-2a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"></path></svg>',
     hide: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 12s3-6.5 8.5-6.5S20.5 12 20.5 12s-3 6.5-8.5 6.5S3.5 12 3.5 12Z"></path><path d="M4 20 20 4"></path></svg>',
+    reference: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="5.5" width="13" height="13" rx="2"></rect><path d="M3.5 15.2l3.4-3.2 3 2.8 2.3-2.1 1.3 1.2"></path><path d="M18.5 12.5v5M16 15h5"></path></svg>',
+    stop: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="7.5" y="7.5" width="9" height="9" rx="1.6"></rect></svg>',
   };
 
   const draw = {
@@ -914,6 +917,7 @@
 
     const ui = draw.els;
     if (ui.prompt) ui.prompt.value = '';
+    if (ui.promptClear) ui.promptClear.disabled = true;
     if (ui.counter) {
       ui.counter.textContent = '0 / 2000';
       ui.counter.classList.remove('is-warn');
@@ -1078,11 +1082,22 @@
     scroll.append(prefillNote);
 
     /* Prompt */
-    const promptField = el('div', 'field');
+    const promptField = el('div', 'field prompt-field');
+    const promptHead = el('div', 'prompt-head');
     const counter = el('span', 'label-hint char-count', '0 / 2000');
     counter.setAttribute('aria-hidden', 'true');
+    const clearPrompt = el('button', 'prompt-clear');
+    clearPrompt.type = 'button';
+    clearPrompt.title = '清空提示词';
+    clearPrompt.setAttribute('aria-label', '清除提示词');
+    clearPrompt.append(
+      el('span', 'prompt-clear-mark', '×'),
+      el('span', 'prompt-clear-text', '清除'),
+    );
+    const promptTools = el('div', 'prompt-tools');
+    promptTools.append(counter, clearPrompt);
     const promptLabel = fieldLabel('提示词', '', 'drawPrompt');
-    promptLabel.append(counter);
+    promptHead.append(promptLabel, promptTools);
     const prompt = el('textarea', 'input textarea');
     prompt.id = 'drawPrompt';
     prompt.name = 'prompt';
@@ -1091,7 +1106,7 @@
     prompt.spellcheck = false;
     prompt.placeholder = '例如：黄昏时的海边小站，暖色灯光，潮湿站台，胶片颗粒。';
     prompt.value = draw.values.prompt;
-    promptField.append(promptLabel, prompt);
+    promptField.append(promptHead, prompt);
     scroll.append(promptField);
 
     function syncPrompt() {
@@ -1099,12 +1114,27 @@
       const used = prompt.value.length;
       counter.textContent = `${used} / 2000`;
       counter.classList.toggle('is-warn', used > 1900);
+      clearPrompt.disabled = used === 0;
+    }
+
+    function clearPromptText() {
+      if (!prompt.value) {
+        prompt.focus();
+        return;
+      }
+      prompt.value = '';
+      draw.values.prompt = '';
+      syncPrompt();
+      clearDrawError();
+      prompt.focus({ preventScroll: true });
+      announce('提示词已清空');
     }
 
     prompt.addEventListener('input', () => {
       syncPrompt();
       clearDrawError();
     });
+    clearPrompt.addEventListener('click', clearPromptText);
     syncPrompt();
 
     /* References */
@@ -1213,6 +1243,7 @@
     form.addEventListener('submit', handleDrawSubmit);
 
     draw.els.prompt = prompt;
+    draw.els.promptClear = clearPrompt;
     draw.els.prefillNote = prefillNote;
     draw.els.prefillText = prefillText;
     draw.els.submit = submit;
@@ -1420,6 +1451,74 @@
     } else if (added.length) {
       hideRefAlert();
     }
+    return added.length;
+  }
+
+  function safeReferenceSlug(value) {
+    const cleaned = String(value || '')
+      .replace(/[^A-Za-z0-9_-]/g, '')
+      .slice(0, 24);
+    return cleaned || 'image';
+  }
+
+  function referenceExtension(type) {
+    if (type === 'image/jpeg') return 'jpg';
+    if (type === 'image/webp') return 'webp';
+    if (type === 'image/gif') return 'gif';
+    return 'png';
+  }
+
+  async function useImageAsReference(url, idHint, button) {
+    if (!url) {
+      toast('这张图暂时不能用作参考。');
+      return;
+    }
+    if (draw.refs.length >= DRAW_MAX_REFS) {
+      toast('参考图最多 4 张，先移除一张再试。');
+      return;
+    }
+    if (button) {
+      if (button.disabled) return;
+      button.disabled = true;
+      button.classList.add('is-busy');
+    }
+    try {
+      const response = await fetch(url, { credentials: 'same-origin' });
+      if (!response.ok) throw new Error('reference_fetch_failed');
+      const blob = await response.blob();
+      if (!blob.type || !blob.type.startsWith('image/')) {
+        throw new Error('reference_not_image');
+      }
+      if (blob.size > DRAW_MAX_UPLOAD) throw new Error('reference_too_large');
+      if (draw.refs.length >= DRAW_MAX_REFS) {
+        toast('参考图最多 4 张，先移除一张再试。');
+        return;
+      }
+      const filename = `reference-${safeReferenceSlug(idHint)}.${referenceExtension(blob.type)}`;
+      const file = new File([blob], filename, { type: blob.type });
+      const added = addReferenceFiles([file]);
+      if (!added) throw new Error('reference_rejected');
+      toast('已添加到参考图');
+      if (state.route !== '/draw') {
+        closeLightbox();
+        window.LY.navigate('/draw');
+      } else {
+        const field = draw.els.refSlots ? draw.els.refSlots.closest('.field') : null;
+        if (field) field.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        announce(`参考图已添加，现在是 ${draw.refs.length} / ${DRAW_MAX_REFS} 张。`);
+      }
+    } catch (error) {
+      const message = error && error.message;
+      if (message === 'reference_not_image') toast('这张图不是图片格式，无法用作参考。');
+      else if (message === 'reference_too_large') toast('这张图超过 10MB，无法用作参考。');
+      else if (message === 'reference_rejected') toast('参考图没有添加成功，请换一张再试。');
+      else toast('参考图没有添加成功，请稍后再试。');
+    } finally {
+      if (button) {
+        button.disabled = false;
+        button.classList.remove('is-busy');
+      }
+    }
   }
 
   function showDrawError(message) {
@@ -1487,7 +1586,12 @@
     return wrap;
   }
 
-  function buildStatusChip(status) {
+  function buildStatusChip(status, cancelled) {
+    if (cancelled) {
+      const chip = el('span', 'st st--cancelled');
+      chip.append(el('span', 'st-dot'), el('span', null, '已取消'));
+      return chip;
+    }
     const chip = el('span', `st st--${status}`);
     chip.append(el('span', 'st-dot'), el('span', null, DRAW_STATUS[status] || status));
     return chip;
@@ -1499,16 +1603,26 @@
     const lead = el('div', 'task-lead');
     const statusLine = el('div', 'task-status-line');
     statusLine.append(
-      buildStatusChip(generation.status),
+      buildStatusChip(generation.status, generation.error === 'cancelled by user'),
       el('span', 'task-id', `#${String(generation.id).slice(0, 8)}`),
     );
     lead.append(el('p', 'eyebrow', 'CURRENT RUN'), statusLine);
     head.append(lead);
 
     if (isActiveStatus(generation.status)) {
+      const side = el('div', 'task-head-side');
       const time = el('span', 'task-time', elapsedText(generation));
       time.dataset.elapsed = '';
-      head.append(time);
+      const cancel = el('button', 'task-cancel');
+      cancel.type = 'button';
+      cancel.title = '停止这次生成，预扣的额度会退回';
+      const cancelLabel = el('span', 'task-cancel-label', '取消生成');
+      cancel.append(drawIcon('stop'), cancelLabel);
+      cancel.addEventListener('click', () =>
+        cancelGeneration(generation.id, cancel, cancelLabel),
+      );
+      side.append(time, cancel);
+      head.append(side);
     } else {
       head.append(
         el(
@@ -1648,11 +1762,21 @@
     const actions = el('div', 'result-actions');
     const download = actionFor('download', '下载', '下载原图');
     download.button.addEventListener('click', () => downloadResult(generation, index));
+    const reference = actionFor('reference', '参考', '用作参考图');
+    reference.button.addEventListener('click', () =>
+      useImageAsReference(result.url, generation.id, reference.button),
+    );
     const save = actionFor('save', '保存', '保存到我的创作');
     const share = actionFor('share', '分享', '分享到画廊');
     const remove = actionFor('delete', '删除', '删除整组生成记录');
 
-    actions.append(download.button, save.button, share.button, remove.button);
+    actions.append(
+      download.button,
+      reference.button,
+      save.button,
+      share.button,
+      remove.button,
+    );
 
     if (draw.saved.has(index)) {
       save.button.classList.add('is-saved');
@@ -1712,14 +1836,27 @@
   }
 
   function buildFailure(generation) {
-    const card = el('div', 'fail-card');
-    const detail = String(generation.error || '模型没有返回可用的结果。').slice(0, 300);
-    card.append(
-      el('p', 'eyebrow', 'GENERATION FAILED'),
-      el('h3', 'fail-title', '这次生成没有完成'),
-      el('p', 'fail-note', '模型服务这次没有返回可用的图像。可以直接重试；如果反复失败，请稍后再试。'),
-      el('p', 'fail-detail', `技术信息：${detail}`),
-    );
+    const cancelled = generation.error === 'cancelled by user';
+    const card = el('div', cancelled ? 'fail-card fail-card--cancelled' : 'fail-card');
+    if (cancelled) {
+      card.append(
+        el('p', 'eyebrow', 'GENERATION CANCELLED'),
+        el('h3', 'fail-title', '已取消这次生成'),
+        el(
+          'p',
+          'fail-note',
+          '这次生成已经停下，预扣的额度已经退回。可以直接重试，也可以改改提示词再开始。',
+        ),
+      );
+    } else {
+      const detail = String(generation.error || '模型没有返回可用的结果。').slice(0, 300);
+      card.append(
+        el('p', 'eyebrow', 'GENERATION FAILED'),
+        el('h3', 'fail-title', '这次生成没有完成'),
+        el('p', 'fail-note', '模型服务这次没有返回可用的图像。可以直接重试；如果反复失败，请稍后再试。'),
+        el('p', 'fail-detail', `技术信息：${detail}`),
+      );
+    }
     const actions = el('div', 'fail-actions');
     const retry = el('button', 'action-btn action-btn--primary');
     retry.type = 'button';
@@ -2036,6 +2173,75 @@
     }
   }
 
+  async function refreshCurrentGeneration(generationId) {
+    try {
+      const fresh = await api(`/api/generations/${encodeURIComponent(generationId)}`);
+      if (!draw.current || draw.current.id !== generationId) return;
+      draw.current = fresh;
+      draw.renderedKey = '';
+      renderStage();
+      updateSubmitAvailability();
+      if (isActiveStatus(fresh.status)) {
+        startPolling(2000);
+      } else {
+        stopPolling();
+        refreshDrawQuota();
+      }
+    } catch {
+      /* keep the current view; the next poll or reload will sort it out */
+    }
+  }
+
+  async function cancelGeneration(generationId, button, labelEl) {
+    const current = draw.current;
+    if (!current || current.id !== generationId) return;
+    if (!isActiveStatus(current.status)) return;
+    if (button) {
+      if (button.disabled) return;
+      button.disabled = true;
+      button.classList.add('is-busy');
+      button.setAttribute('aria-busy', 'true');
+    }
+    if (labelEl) labelEl.textContent = '正在取消';
+
+    try {
+      await api(`/api/generations/${encodeURIComponent(generationId)}/cancel`, {
+        method: 'POST',
+      });
+      if (draw.current && draw.current.id === generationId) {
+        stopPolling();
+        draw.current = {
+          ...draw.current,
+          status: 'failed',
+          error: 'cancelled by user',
+          finished_at: Math.floor(Date.now() / 1000),
+        };
+        draw.renderedKey = '';
+        renderStage();
+        updateSubmitAvailability();
+      }
+      toast('已取消生成，额度已退回');
+      announce('生成已取消，额度已经退回。');
+      refreshDrawQuota();
+    } catch (error) {
+      const rearm = () => {
+        if (!button) return;
+        button.disabled = false;
+        button.classList.remove('is-busy');
+        button.removeAttribute('aria-busy');
+        if (labelEl) labelEl.textContent = '取消生成';
+      };
+      if (error.status === 409) {
+        toast('这次生成已经结束了');
+        rearm();
+        await refreshCurrentGeneration(generationId);
+        return;
+      }
+      toast(drawErrorMessage(error, '取消没有完成，请稍后再试。'));
+      rearm();
+    }
+  }
+
   /* ---- Polling ----------------------------------------------- */
 
   function stopPolling() {
@@ -2073,7 +2279,12 @@
           toast('作品已经生成');
           announce('生成完成，结果已经可以查看。');
         } else if (fresh.status === 'failed' && previousStatus !== 'failed') {
-          toast('这次生成没有完成');
+          if (fresh.error === 'cancelled by user') {
+            toast('已取消生成，额度已退回');
+            announce('生成已取消，额度已经退回。');
+          } else {
+            toast('这次生成没有完成');
+          }
         }
       } else {
         draw.pollTimer = window.setTimeout(pollGeneration, 2000);
@@ -2311,6 +2522,35 @@
       download: (item, i) => ({
         url: item.url,
         filename: downloadFilename(generation, i),
+      }),
+      detail: (item, i) => ({
+        kicker: 'RESULT · 生成结果',
+        prompt: promptText || '未填写提示词',
+        facts: [
+          ['模型', modelLabel(generation.model)],
+          ['尺寸', displaySize(generation.size)],
+          [
+            '分辨率',
+            generation.resolution && generation.resolution !== 'auto'
+              ? generation.resolution
+              : '自动',
+          ],
+          ['质量', qualityLabel(generation.quality || 'auto')],
+          ['第几张', `${i + 1} / ${results.length}`],
+        ],
+        actions: [
+          {
+            label: '用作参考',
+            icon: 'reference',
+            onClick: (button) => useImageAsReference(item.url, generation.id, button),
+          },
+          {
+            label: '下载原图',
+            icon: 'download',
+            tone: 'primary',
+            onClick: () => downloadUrl(item.url, downloadFilename(generation, i)),
+          },
+        ],
       }),
     });
   }
@@ -2699,10 +2939,23 @@
         el('span', 'author-name', item.username || '成员'),
       );
       meta.append(author, el('span', 'media-when', formatWhen(item.created_at)));
+      const galleryActions = el('div', 'media-actions');
+      const reference = el('button', 'media-ref');
+      reference.type = 'button';
+      reference.title = '把这张图加进画图页的参考图';
+      reference.append(
+        collectionIcon('reference'),
+        el('span', 'media-ref-label', '用作参考'),
+      );
+      reference.addEventListener('click', () =>
+        useImageAsReference(item.url, item.id, reference),
+      );
+      galleryActions.append(reference);
       bodyInfo.append(
         meta,
         prompt,
         el('p', 'media-dims', displaySize(params.size)),
+        galleryActions,
       );
     } else {
       const meta = el('div', 'archive-meta');
@@ -3044,6 +3297,11 @@
             label: '复制提示词',
             icon: 'copy',
             onClick: (button) => copyPromptText(promptText, button),
+          },
+          {
+            label: '用作参考',
+            icon: 'reference',
+            onClick: (button) => useImageAsReference(item.url, item.id, button),
           },
           {
             label: '同款生成',
