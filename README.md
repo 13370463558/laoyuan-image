@@ -77,20 +77,29 @@ curl -s https://image.example.com/healthz
 | --- | --- |
 | `FAKE_MCP=1` | 开发/测试用，使用内置假 MCP，不访问真实上游 |
 
-运行时参数存放在 `data/config.json`（不存在时使用内置默认值，不会自动创建）。可用键及默认值：
+运行时参数存放在 `data/config.json`（不存在时使用内置默认值；首次在管理后台保存模型设置时会自动创建，权限 `600`）。可用键及默认值：
 
 | 键 | 默认值 | 说明 |
 | --- | --- | --- |
 | `port` | `7866` | 服务端口（实际监听端口以 uvicorn 参数为准） |
 | `mcp_url` | `http://127.0.0.1:3425/mcp/magpie/image` | 上游 MCP 端点 |
-| `default_model` | `workbuddy-ai/hy-image-3.5` | 默认模型 |
-| `allowed_models` | 见 `app/config.py` | 允许提交的模型列表 |
+| `default_model` | `workbuddy-ai/hy-image-3.5` | 默认模型（须在 `allowed_models` 中） |
+| `allowed_models` | 见 `app/config.py` | 对普通用户开放的模型列表 |
 | `retention_days` | `7` | 「我的创作」保留天数 |
 | `default_daily_limit` | `50` | 新用户每日生成张数 |
 | `generation_concurrency` | `2` | 生成任务并发数 |
 | `max_reference_images` | `4` | 单次请求参考图上限 |
 | `max_upload_mb` | `10` | 单张参考图大小上限（MB） |
 | `session_days` | `7` | 登录会话有效期 |
+
+### 模型管理
+
+`allowed_models` 与 `default_model` 建议通过管理后台调整，不必手改文件：
+
+- `GET /api/admin/models`（管理员）：从 MCP `tools/list` 读取 `generate_image` 的 `model.enum` 得到 `available`，同时返回当前 `enabled` 与 `default_model`。MCP 不可用时 `available` 为空、`error` 给出原因，`enabled`/`default_model` 仍返回已保存配置。
+- `PATCH /api/admin/models`（管理员，需 CSRF）：body 为 `{"enabled_models": [...], "default_model": "..."}`。模型必须在 `available` 中；MCP 不可用时只接受当前已启用的模型。保存后写入 `data/config.json`，重启仍生效。
+- `GET /api/models`（登录用户）：返回 `{"models": [{"id", "label"}], "default_model"}`，只包含管理员启用的模型；提交生成时后端同样按该列表校验，未启用的模型返回 400 `model not allowed`。
+
 
 ## 安全说明
 

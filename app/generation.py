@@ -42,6 +42,7 @@ REFERENCE_MAX_BYTES = 4 * 1024 * 1024
 
 api_router = APIRouter(prefix="/api/generations", tags=["generations"])
 media_router = APIRouter(prefix="/media/generations", tags=["generations"])
+models_router = APIRouter(prefix="/api", tags=["models"])
 
 
 class QuotaExceeded(Exception):
@@ -176,12 +177,40 @@ class GenerationService:
         self.allowed_models = tuple(
             self.config.get("allowed_models") or ALLOWED_MODELS
         )
+        configured_default = self.config.get("default_model")
+        self.default_model = (
+            configured_default
+            if configured_default in self.allowed_models
+            else self.allowed_models[0]
+        )
         self._mcp_factory = mcp_factory or (lambda: default_mcp_client(self.config))
         self._concurrency = max(1, int(self.config.get("generation_concurrency", 2)))
         self._queue = asyncio.Queue()
         self._tasks = []
         self._started = False
         self._cancelled: set[int] = set()
+
+    # -- model selection ---------------------------------------------------
+    def update_models(self, enabled_models, default_model=None):
+        """Replace the enabled model list, keeping at least one model.
+
+        Raises ``ValueError`` when every entry is blank.
+        """
+        enabled = []
+        for model in enabled_models or []:
+            text = str(model or "").strip()
+            if text and text not in enabled:
+                enabled.append(text)
+        if not enabled:
+            raise ValueError("at least one model required")
+
+        self.allowed_models = tuple(enabled)
+        chosen = str(default_model or "").strip()
+        if chosen not in self.allowed_models:
+            chosen = self.allowed_models[0]
+        self.default_model = chosen
+        self.config["allowed_models"] = list(self.allowed_models)
+        self.config["default_model"] = chosen
 
     # -- lifecycle ---------------------------------------------------------
     async def start(self):
@@ -650,6 +679,19 @@ def _detail(request: Request, generation_id):
     return service, generation
 
 
+@models_router.get("/models")
+def list_models(request: Request, user: dict = Depends(auth.get_current_user)):
+    """Return the models the current user may pick, with display labels."""
+    service = _service(request)
+    return {
+        "models": [
+            {"id": model, "label": config.model_label(model)}
+            for model in service.allowed_models
+        ],
+        "default_model": service.default_model,
+    }
+
+
 @api_router.post("")
 async def submit_generation(
     request: Request,
@@ -674,16 +716,16 @@ async def submit_generation(
         if content_type and not content_type.startswith("image/"):
             raise HTTPException(status_code=400, detail="invalid image type")
         uploads.append((upload.filename, await upload.read()))
+    service = _service(request)
     req = GenerationRequest(
         prompt=prompt,
-        model=model or config.DEFAULTS["default_model"],
+        model=model or service.default_model,
         size=size,
         resolution=resolution,
         quality=quality,
         n=n,
         reference_files=[name for name, _data in uploads],
     )
-    service = _service(request)
     try:
         generation_id = await service.submit(user["id"], req, uploads)
     except QuotaExceeded:

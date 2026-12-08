@@ -197,6 +197,7 @@ def create_app(db_path=None, mcp_factory=None):
     application.include_router(auth.router)
     application.include_router(admin.router)
     application.include_router(generation.api_router)
+    application.include_router(generation.models_router)
     application.include_router(generation.media_router)
     application.include_router(creations.api_router)
     application.include_router(creations.media_router)

@@ -110,6 +110,23 @@ class MCPClient:
         except ValueError as exc:
             raise MCPError(f"invalid SSE JSON payload: {exc}") from exc
 
+    async def list_tools(self):
+        """Return the ``tools/list`` catalog from the MCP endpoint."""
+        await self.connect()
+        body = await self._post(
+            {
+                "jsonrpc": "2.0",
+                "id": self._next_id(),
+                "method": "tools/list",
+                "params": {},
+            }
+        )
+        result = body.get("result") if isinstance(body, dict) else None
+        tools = result.get("tools") if isinstance(result, dict) else None
+        if not isinstance(tools, list):
+            raise MCPError("invalid tools/list response")
+        return tools
+
     async def call_tool(self, name, arguments):
         """Call a tool and return the raw MCP ``result`` object."""
         await self.connect()
