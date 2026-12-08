@@ -32,6 +32,8 @@ MODEL_LABELS = {
     "workbuddy/hunyuan-image-alpha": "混元图像 Alpha",
     "hhj/agnes-image-2.5-flash": "Agnes 2.5 Flash",
     "qwen/qwen-image-3.0": "Qwen 图像 3.0",
+    "insta/gpt-6-luna-image": "GPT-6 Luna Image",
+    "minimax-code-global/MiniMax-Image": "MiniMax Image",
 }
 
 

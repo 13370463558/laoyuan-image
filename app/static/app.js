@@ -62,6 +62,15 @@
   const ROUTE_MAP = new Map(ROUTES.map((route) => [route.path, route]));
   const customViews = new Map();
 
+  const MODEL_LABEL_FALLBACK = {
+    'workbuddy-ai/hy-image-3.5': '混元图像 3.5',
+    'workbuddy/hunyuan-image-alpha': '混元图像 Alpha',
+    'hhj/agnes-image-2.5-flash': 'Agnes 2.5 Flash',
+    'qwen/qwen-image-3.0': 'Qwen 图像 3.0',
+    'insta/gpt-6-luna-image': 'GPT-6 Luna Image',
+    'minimax-code-global/MiniMax-Image': 'MiniMax Image',
+  };
+
   const state = {
     user: null,
     route: null,
@@ -762,7 +771,7 @@
     if (!model) {
       return state.models.length ? '默认模型' : '暂无可用模型';
     }
-    return state.modelLabels.get(model) || model;
+    return state.modelLabels.get(model) || MODEL_LABEL_FALLBACK[model] || model;
   }
 
   function qualityLabel(quality) {
@@ -4731,7 +4740,7 @@
         const id = String(raw || '');
         if (!id || seen.has(id)) continue;
         seen.add(id);
-        catalog.push({ id, label: id, offline: true });
+        catalog.push({ id, label: MODEL_LABEL_FALLBACK[id] || id, offline: true });
       }
 
       ctx.models = catalog;
