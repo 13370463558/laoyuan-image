@@ -168,8 +168,12 @@ cd /opt/laoyuan-image
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 
+# 服务默认以 www-data 运行，需要可写 data/ 目录
+sudo mkdir -p /opt/laoyuan-image/data
+sudo chown -R www-data:www-data /opt/laoyuan-image/data
+
 # 2. 调整 deploy/ 中的路径和域名
-#    - deploy/laoyuan-image.service
+#    - deploy/laoyuan-image.service（如不用 www-data，请同步修改 User/Group）
 #    - deploy/nginx.conf（server_name 改成你的域名）
 
 # 3. systemd
