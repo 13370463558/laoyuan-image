@@ -32,6 +32,10 @@ else
   log "venv 已存在，跳过创建"
 fi
 
+# 运行数据目录（服务默认以 www-data 运行）
+mkdir -p data
+sudo chown -R www-data:www-data data
+
 # 2. systemd 服务
 if ! cmp -s deploy/laoyuan-image.service "/etc/systemd/system/${SERVICE}.service"; then
   log "安装 systemd 服务"
